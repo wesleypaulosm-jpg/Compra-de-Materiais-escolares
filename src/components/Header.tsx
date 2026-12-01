@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 export type ActiveTab = 'lists' | 'consolidated' | 'database' | 'discounts';
@@ -15,6 +16,8 @@ export function Header({
   onCopySummary,
   copied,
 }: HeaderProps) {
+  const [logoError, setLogoError] = useState(false);
+
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'lists', label: 'Montar Listas' },
     { id: 'consolidated', label: 'Pedido Consolidado' },
@@ -24,14 +27,36 @@ export function Header({
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3.5 sm:px-6 lg:px-8">
-        {/* Zone 1: Single-element Brand Wordmark */}
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6 lg:px-8">
+        {/* Zone 1: Brand Logo + Wordmark */}
         <button
           type="button"
           onClick={() => onTabChange('lists')}
-          className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          className="inline-flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-lg"
         >
-          Lista Coletiva
+          <span className="inline-flex h-10 w-10 items-center justify-center overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f6f6f3] p-0.5 shrink-0">
+            {!logoError ? (
+              <img
+                src="/src/assets/images/logo_pilha_escolar_1796143718394.jpg"
+                alt="Logo Lista Coletiva"
+                referrerPolicy="no-referrer"
+                onError={() => setLogoError(true)}
+                className="h-full w-full object-contain"
+              />
+            ) : (
+              <svg
+                viewBox="0 0 64 64"
+                className="h-7 w-7 text-blue-700"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect x="10" y="40" width="44" height="10" rx="2" fill="currentColor" />
+                <rect x="14" y="28" width="36" height="10" rx="2" fill="#D97706" />
+                <rect x="18" y="16" width="28" height="10" rx="2" fill="#0F172A" />
+              </svg>
+            )}
+          </span>
+          <span>Lista Coletiva</span>
         </button>
 
         {/* Zone 2: Clean single-line navigation links */}
