@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
-export type ActiveTab = 'lists' | 'consolidated' | 'database' | 'discounts';
+export type ActiveTab =
+  | 'lists'
+  | 'consolidated'
+  | 'report'
+  | 'quote'
+  | 'database'
+  | 'discounts';
 
 interface HeaderProps {
   activeTab: ActiveTab;
@@ -21,18 +27,20 @@ export function Header({
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'lists', label: 'Montar Listas' },
     { id: 'consolidated', label: 'Pedido Consolidado' },
+    { id: 'report', label: 'Relatório' },
+    { id: 'quote', label: 'Orçamento' },
     { id: 'database', label: 'Planilha / Banco' },
     { id: 'discounts', label: 'Descontos' },
   ];
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6 lg:px-8">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 lg:gap-6 px-4 py-3 sm:px-6 lg:px-8">
         {/* Zone 1: Brand Logo + Wordmark */}
         <button
           type="button"
           onClick={() => onTabChange('lists')}
-          className="inline-flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-lg"
+          className="inline-flex items-center gap-2.5 font-display text-lg lg:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-lg"
         >
           <span className="inline-flex h-10 w-10 items-center justify-center overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f6f6f3] p-0.5 shrink-0">
             {!logoError ? (
@@ -61,7 +69,7 @@ export function Header({
 
         {/* Zone 2: Clean single-line navigation links */}
         <nav
-          className="flex items-center gap-6 overflow-x-auto"
+          className="flex items-center gap-4 lg:gap-5 overflow-x-auto"
           aria-label="Navegação principal"
         >
           {navItems.map((item) => {

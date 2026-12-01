@@ -25,6 +25,8 @@ import { DatabaseSpreadsheetView } from './components/DatabaseSpreadsheetView';
 import { DiscountRulesView } from './components/DiscountRulesView';
 import { GroupControlsBar } from './components/GroupControlsBar';
 import { ActiveTab, Header } from './components/Header';
+import { QuoteView } from './components/QuoteView';
+import { ReportView } from './components/ReportView';
 import { StationeryTable } from './components/StationeryTable';
 import {
   buildItemsForLevel,
@@ -790,6 +792,21 @@ export default function App() {
             onCopySummary={handleCopySummary}
             copied={copied}
             onBackToLists={() => setActiveTab('lists')}
+          />
+        )}
+
+        {activeTab === 'report' && (
+          <ReportView
+            lists={state.lists}
+            discountPercent={discountPercent}
+          />
+        )}
+
+        {activeTab === 'quote' && (
+          <QuoteView
+            orders={orders}
+            lists={state.lists}
+            discountPercent={discountPercent}
           />
         )}
 
