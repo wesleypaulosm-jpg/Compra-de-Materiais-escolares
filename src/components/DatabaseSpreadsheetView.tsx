@@ -25,6 +25,11 @@ import {
   OperationType,
 } from '../lib/firebase';
 import {
+  createManualOrderRow,
+  formatFirestoreActionError,
+  sendListToOrdersDatabase,
+} from '../lib/orderSync';
+import {
   GradeLevelKey,
   GradeList,
   OrderStatus,
@@ -170,6 +175,7 @@ export function DatabaseSpreadsheetView({
   const [statusFilter, setStatusFilter] = useState<OrderStatus | 'all'>('all');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
   const [userFormError, setUserFormError] = useState('');
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
@@ -211,79 +217,49 @@ export function DatabaseSpreadsheetView({
   }, [filteredOrders]);
 
   const showTempFeedback = (msg: string) => {
+    setErrorMsg('');
     setFeedback(msg);
-    setTimeout(() => setFeedback(''), 3500);
+    setTimeout(() => setFeedback(''), 4500);
+  };
+
+  const showTempError = (msg: string) => {
+    setFeedback('');
+    setErrorMsg(msg);
   };
 
   const handleSendCurrentListToDatabase = async () => {
     setSubmitting(true);
-    const summary = calculateListSummary(activeList, discountPercent);
-    const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const activeItems = activeList.items
-      .filter((i) => i.quantityPerChild > 0)
-      .map((i) => `${i.quantityPerChild * activeList.peopleCount} ${i.unitLabel} ${i.name}${i.brand ? ` (${i.brand})` : ''}`)
-      .join('; ')
-      .slice(0, 1950);
-
-    const payload = {
-      id: orderId,
-      ownerId: currentUser.uid,
-      ownerName: currentUser.displayName.slice(0, 100) || 'Participante',
-      ownerEmail: currentUser.email.slice(0, 150),
-      levelKey: activeList.levelKey,
-      levelLabel: activeList.levelLabel.slice(0, 120) || 'Lista Escolar',
-      peopleCount: Math.max(1, Math.min(999, activeList.peopleCount)),
-      itemsCount: summary.activeItemsCount,
-      unitsCount: summary.totalPhysicalUnits,
-      unitListPrice: Number(summary.perChildFinalTotal.toFixed(2)),
-      discountPercent: Number(discountPercent.toFixed(2)),
-      finalTotalPrice: Number(summary.groupFinalTotal.toFixed(2)),
-      status: 'pendente' as OrderStatus,
-      notes: '',
-      itemsSummary: activeItems,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
+    setErrorMsg('');
     try {
-      await setDoc(doc(db, 'orders', orderId), payload);
-      showTempFeedback('Lista enviada para a planilha do banco de dados.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `orders/${orderId}`);
+      const result = await sendListToOrdersDatabase({
+        currentUser,
+        activeList,
+        discountPercent,
+        orders,
+      });
+      if (result.ok) {
+        showTempFeedback(result.message);
+      } else {
+        showTempError(result.message);
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleAddManualRow = async () => {
-    if (!isAnyAdmin) return;
     setSubmitting(true);
-    const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const payload = {
-      id: orderId,
-      ownerId: currentUser.uid,
-      ownerName: 'Novo Participante',
-      ownerEmail: currentUser.email.slice(0, 150),
-      levelKey: 'fund1' as GradeLevelKey,
-      levelLabel: 'Fundamental I',
-      peopleCount: 1,
-      itemsCount: 0,
-      unitsCount: 0,
-      unitListPrice: 0,
-      discountPercent: 0,
-      finalTotalPrice: 0,
-      status: 'pendente' as OrderStatus,
-      notes: 'Lançamento manual na planilha',
-      itemsSummary: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
+    setErrorMsg('');
     try {
-      await setDoc(doc(db, 'orders', orderId), payload);
-      showTempFeedback('Nova linha adicionada à planilha.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `orders/${orderId}`);
+      const result = await createManualOrderRow({
+        currentUser,
+        activeList,
+      });
+      if (result.ok) {
+        showTempFeedback(result.message);
+      } else {
+        showTempError(result.message);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -293,7 +269,6 @@ export function DatabaseSpreadsheetView({
     order: SpreadsheetOrder,
     patch: Partial<SpreadsheetOrder>
   ) => {
-    const path = `orders/${order.id}`;
     try {
       const nextPayload: Record<string, unknown> = {
         updatedAt: serverTimestamp(),
@@ -308,14 +283,20 @@ export function DatabaseSpreadsheetView({
         nextPayload.levelLabel = patch.levelLabel.trim().slice(0, 120) || 'Lista';
       }
       if (patch.peopleCount !== undefined) {
-        const people = Math.max(1, Math.min(999, patch.peopleCount));
+        const rawPeople = Number.isFinite(patch.peopleCount) ? patch.peopleCount : 1;
+        const people = Math.max(1, Math.min(999, Math.round(rawPeople)));
         nextPayload.peopleCount = people;
-        nextPayload.finalTotalPrice = Number((order.unitListPrice * people).toFixed(2));
+        nextPayload.finalTotalPrice = Number(
+          Math.max(0, Math.min(100000000, order.unitListPrice * people)).toFixed(2)
+        );
       }
       if (patch.unitListPrice !== undefined) {
-        const unit = Math.max(0, Math.min(1000000, patch.unitListPrice));
+        const rawUnit = Number.isFinite(patch.unitListPrice) ? patch.unitListPrice : 0;
+        const unit = Number(Math.max(0, Math.min(1000000, rawUnit)).toFixed(2));
         nextPayload.unitListPrice = unit;
-        nextPayload.finalTotalPrice = Number((unit * order.peopleCount).toFixed(2));
+        nextPayload.finalTotalPrice = Number(
+          Math.max(0, Math.min(100000000, unit * order.peopleCount)).toFixed(2)
+        );
       }
       if (patch.status !== undefined && isAnyAdmin) {
         nextPayload.status = patch.status;
@@ -326,23 +307,23 @@ export function DatabaseSpreadsheetView({
 
       await updateDoc(doc(db, 'orders', order.id), nextPayload);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      console.error('Erro ao atualizar linha da planilha:', err);
+      showTempError(formatFirestoreActionError(err));
     }
   };
 
   const handleDeleteOrder = async (orderId: string) => {
-    const path = `orders/${orderId}`;
     try {
       await deleteDoc(doc(db, 'orders', orderId));
       showTempFeedback('Registro removido da planilha.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
+      console.error('Erro ao excluir pedido:', err);
+      showTempError(formatFirestoreActionError(err));
     }
   };
 
   const handleChangeUserRole = async (targetUser: UserAccount, nextRole: UserRole) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
-    const path = `users/${targetUser.uid}`;
     try {
       await updateDoc(doc(db, 'users', targetUser.uid), {
         role: nextRole,
@@ -352,20 +333,21 @@ export function DatabaseSpreadsheetView({
         `Permissão de ${targetUser.displayName} atualizada para ${ROLE_LABELS[nextRole]}.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      console.error('Erro ao atualizar permissão:', err);
+      showTempError(formatFirestoreActionError(err));
     }
   };
 
   const handleToggleUserActive = async (targetUser: UserAccount) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
-    const path = `users/${targetUser.uid}`;
     try {
       await updateDoc(doc(db, 'users', targetUser.uid), {
         active: !targetUser.active,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      console.error('Erro ao alterar situação do usuário:', err);
+      showTempError(formatFirestoreActionError(err));
     }
   };
 
@@ -599,6 +581,22 @@ export function DatabaseSpreadsheetView({
         </div>
       )}
 
+      {errorMsg && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs font-medium text-red-700 dark:text-red-300"
+        >
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            className="font-semibold underline hover:no-underline shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {/* Sub-navigation tabs when Admin */}
       {isAnyAdmin && (
         <div className="flex items-center gap-1.5 w-fit rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
@@ -662,17 +660,15 @@ export function DatabaseSpreadsheetView({
               </select>
             </div>
 
-            {isAnyAdmin && (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={handleAddManualRow}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
-              >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Nova Linha Manual</span>
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleAddManualRow}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isAnyAdmin ? 'Nova Linha Manual' : 'Novo Pedido Manual'}</span>
+            </button>
           </div>
 
           {/* Spreadsheet Grid */}
@@ -855,7 +851,7 @@ export function DatabaseSpreadsheetView({
 
                           {/* Unit. Lista */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums">
-                            {isAnyAdmin ? (
+                            {canEditRow ? (
                               <SpreadsheetCellInput
                                 type="number"
                                 step="0.01"

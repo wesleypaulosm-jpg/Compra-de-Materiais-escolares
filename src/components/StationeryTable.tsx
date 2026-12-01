@@ -3,6 +3,7 @@ import {
   Minus,
   Plus,
   Search,
+  Send,
   Sparkles,
   Trash2,
   X,
@@ -13,6 +14,7 @@ import {
   MASTER_CATALOG,
   SUGGESTED_BRANDS,
 } from '../data/catalog';
+import { SendOrderResult } from '../lib/orderSync';
 import { CategoryId, GradeList, StationeryItem } from '../types/stationery';
 import { formatBRL, formatNumber } from '../utils/calculations';
 
@@ -93,6 +95,8 @@ interface StationeryTableProps {
   onDeleteItem: (listId: string, itemId: string) => void;
   onLoadLevelSuggestions: (listId: string) => void;
   onClearList: (listId: string) => void;
+  onSendOrderToSpreadsheet?: () => Promise<SendOrderResult>;
+  onOpenSpreadsheet?: () => void;
 }
 
 export function StationeryTable({
@@ -103,6 +107,8 @@ export function StationeryTable({
   onDeleteItem,
   onLoadLevelSuggestions,
   onClearList,
+  onSendOrderToSpreadsheet,
+  onOpenSpreadsheet,
 }: StationeryTableProps) {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
@@ -111,10 +117,22 @@ export function StationeryTable({
   const [newCategory, setNewCategory] = useState<CategoryId>('cadernos');
   const [newUnit, setNewUnit] = useState('un');
   const [newBrand, setNewBrand] = useState('');
-  const [newQty, setNewQty] = useState(1);
+  const [newQtyText, setNewQtyText] = useState('1');
   const [newPrice, setNewPrice] = useState('');
+  const [sendingOrder, setSendingOrder] = useState(false);
+  const [actionStatus, setActionStatus] = useState<{
+    ok: boolean;
+    message: string;
+    fromSend?: boolean;
+  } | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const parsedNewQty = Math.max(1, Math.min(999, parseInt(newQtyText, 10) || 1));
+
+  const showActionStatus = (ok: boolean, message: string, fromSend = false) => {
+    setActionStatus({ ok, message, fromSend });
+  };
 
   const handleNameChange = (val: string) => {
     setNewName(val);
@@ -136,21 +154,39 @@ export function StationeryTable({
   const handleAddItemSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      showActionStatus(false, 'Digite o nome do item de papelaria para acrescentar.');
+      nameInputRef.current?.focus();
+      return;
+    }
     const parsedPrice = parseFloat(newPrice.replace(',', '.'));
     onAddCustomItem(list.id, {
       name: trimmed,
       category: newCategory,
       unitLabel: newUnit.trim() || 'un',
       brand: newBrand.trim(),
-      quantityPerChild: Math.max(1, newQty),
+      quantityPerChild: parsedNewQty,
       unitPrice: Number.isNaN(parsedPrice) || parsedPrice < 0 ? 0 : parsedPrice,
     });
+    setSearch('');
+    setSelectedCategory('all');
     setNewName('');
     setNewBrand('');
-    setNewQty(1);
+    setNewQtyText('1');
     setNewPrice('');
+    showActionStatus(true, `"${trimmed}" acrescentado na lista ${list.levelLabel}.`);
     nameInputRef.current?.focus();
+  };
+
+  const handleSendOrderClick = async () => {
+    if (!onSendOrderToSpreadsheet) return;
+    setSendingOrder(true);
+    try {
+      const result = await onSendOrderToSpreadsheet();
+      showActionStatus(result.ok, result.message, result.ok);
+    } finally {
+      setSendingOrder(false);
+    }
   };
 
   const filteredItems = useMemo(() => {
@@ -199,7 +235,18 @@ export function StationeryTable({
               Digite o nome do material, informe a marca, quantidade por criança e preço unitário para adicionar à lista abaixo.
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onSendOrderToSpreadsheet && (
+              <button
+                type="button"
+                disabled={sendingOrder}
+                onClick={handleSendOrderClick}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{sendingOrder ? 'Enviando...' : 'Enviar Pedido para Planilha'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onLoadLevelSuggestions(list.id)}
@@ -219,6 +266,38 @@ export function StationeryTable({
             )}
           </div>
         </div>
+
+        {actionStatus && (
+          <div
+            role={actionStatus.ok ? 'status' : 'alert'}
+            className={`flex flex-col gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium sm:flex-row sm:items-center sm:justify-between ${
+              actionStatus.ok
+                ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+            }`}
+          >
+            <span>{actionStatus.message}</span>
+            <div className="flex items-center gap-3 shrink-0">
+              {actionStatus.fromSend && onOpenSpreadsheet && (
+                <button
+                  type="button"
+                  onClick={onOpenSpreadsheet}
+                  className="font-semibold underline hover:no-underline"
+                >
+                  Abrir Planilha
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActionStatus(null)}
+                aria-label="Fechar mensagem"
+                className="opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
 
         <form
           onSubmit={handleAddItemSubmit}
@@ -293,7 +372,7 @@ export function StationeryTable({
             <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-0.5">
               <button
                 type="button"
-                onClick={() => setNewQty((q) => Math.max(1, q - 1))}
+                onClick={() => setNewQtyText(String(Math.max(1, parsedNewQty - 1)))}
                 aria-label="Diminuir quantidade do novo item"
                 className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs hover:bg-slate-100 dark:hover:bg-slate-700"
               >
@@ -304,15 +383,14 @@ export function StationeryTable({
                 type="number"
                 min={1}
                 max={999}
-                value={newQty}
-                onChange={(e) =>
-                  setNewQty(Math.max(1, parseInt(e.target.value, 10) || 1))
-                }
+                value={newQtyText}
+                onChange={(e) => setNewQtyText(e.target.value)}
+                onBlur={() => setNewQtyText(String(parsedNewQty))}
                 className="w-full bg-transparent text-center font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
               />
               <button
                 type="button"
-                onClick={() => setNewQty((q) => Math.min(999, q + 1))}
+                onClick={() => setNewQtyText(String(Math.min(999, parsedNewQty + 1)))}
                 aria-label="Aumentar quantidade do novo item"
                 className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs hover:bg-slate-100 dark:hover:bg-slate-700"
               >

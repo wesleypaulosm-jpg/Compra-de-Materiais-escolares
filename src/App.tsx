@@ -58,6 +58,11 @@ import {
   buildShareableText,
   getEffectiveDiscountPercent,
 } from './utils/calculations';
+import {
+  formatFirestoreActionError,
+  sendListToOrdersDatabase,
+  SendOrderResult,
+} from './lib/orderSync';
 
 const STORAGE_KEY = 'lista_coletiva_state_v2';
 const THEME_KEY = 'lista_coletiva_theme';
@@ -133,10 +138,12 @@ export default function App() {
   const [verificationSent, setVerificationSent] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncDone, setSyncDone] = useState(false);
+  const [appSyncError, setAppSyncError] = useState('');
 
   const workspaceLoadedRef = useRef(false);
   const lastSyncedWorkspaceJsonRef = useRef<string>('');
   const syncTimerRef = useRef<number | null>(null);
+  const pendingLocalSyncRef = useRef(false);
 
   // Apply Light / Dark theme class on <html>
   useEffect(() => {
@@ -170,6 +177,8 @@ export default function App() {
         setState(getDefaultState());
         workspaceLoadedRef.current = false;
         lastSyncedWorkspaceJsonRef.current = '';
+        pendingLocalSyncRef.current = false;
+        setAppSyncError('');
         if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
           window.history.replaceState(null, '', '/');
         }
@@ -237,7 +246,8 @@ export default function App() {
           });
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+        console.error('Erro ao inicializar perfil:', err);
+        setAppSyncError(formatFirestoreActionError(err));
       }
 
       setAuthReady(true);
@@ -296,7 +306,8 @@ export default function App() {
         setOrders(rows);
       },
       (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'orders');
+        console.error('Erro ao carregar pedidos:', err);
+        setAppSyncError(formatFirestoreActionError(err));
       }
     );
 
@@ -378,6 +389,7 @@ export default function App() {
             const incomingJson = JSON.stringify(incomingState);
             if (
               !wsSnap.metadata.hasPendingWrites &&
+              !pendingLocalSyncRef.current &&
               incomingJson !== lastSyncedWorkspaceJsonRef.current
             ) {
               lastSyncedWorkspaceJsonRef.current = incomingJson;
@@ -419,6 +431,7 @@ export default function App() {
       },
       (err) => {
         workspaceLoadedRef.current = true;
+        console.error('Erro ao sincronizar workspace:', err);
         handleFirestoreError(err, OperationType.GET, wsPath);
       }
     );
@@ -438,12 +451,12 @@ export default function App() {
 
     const boundedLists = state.lists.slice(0, 12).map((l) => ({
       ...l,
-      levelLabel: l.levelLabel.slice(0, 120),
+      levelLabel: l.levelLabel.trim().slice(0, 120) || GRADE_LEVEL_META[l.levelKey]?.shortName || 'Lista Escolar',
       items: l.items.slice(0, 100),
     }));
 
     const payloadState: PersistedState = {
-      activeListId: state.activeListId,
+      activeListId: state.activeListId || boundedLists[0]?.id || 'default',
       lists: boundedLists,
       discountConfig: state.discountConfig,
     };
@@ -453,30 +466,35 @@ export default function App() {
       return;
     }
 
+    pendingLocalSyncRef.current = true;
+
     if (syncTimerRef.current) {
       window.clearTimeout(syncTimerRef.current);
     }
 
     syncTimerRef.current = window.setTimeout(() => {
       lastSyncedWorkspaceJsonRef.current = payloadJson;
-      if (isSharedAdminWorkspace) {
-        setDoc(doc(db, 'shared_workspaces', 'coletiva'), {
-          id: 'coletiva',
-          updatedBy: firebaseUser.uid,
-          ...payloadState,
-          updatedAt: serverTimestamp(),
-        }).catch((err) => {
-          console.error('Erro ao sincronizar workspace compartilhado:', err);
-        });
-      } else {
-        setDoc(doc(db, 'workspaces', firebaseUser.uid), {
-          ownerId: firebaseUser.uid,
-          ...payloadState,
-          updatedAt: serverTimestamp(),
-        }).catch((err) => {
+      const writePromise = isSharedAdminWorkspace
+        ? setDoc(doc(db, 'shared_workspaces', 'coletiva'), {
+            id: 'coletiva',
+            updatedBy: firebaseUser.uid,
+            ...payloadState,
+            updatedAt: serverTimestamp(),
+          })
+        : setDoc(doc(db, 'workspaces', firebaseUser.uid), {
+            ownerId: firebaseUser.uid,
+            ...payloadState,
+            updatedAt: serverTimestamp(),
+          });
+
+      writePromise
+        .catch((err) => {
           console.error('Erro ao sincronizar workspace:', err);
+          setAppSyncError(formatFirestoreActionError(err));
+        })
+        .finally(() => {
+          pendingLocalSyncRef.current = false;
         });
-      }
     }, 150);
 
     return () => {
@@ -842,6 +860,23 @@ export default function App() {
           </div>
         </div>
 
+        {/* Sync/Database Alert Banner */}
+        {appSyncError && (
+          <div
+            role="alert"
+            className="flex flex-col gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-3.5 text-xs text-red-800 dark:text-red-300 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <span>{appSyncError}</span>
+            <button
+              type="button"
+              onClick={() => setAppSyncError('')}
+              className="self-start sm:self-auto font-semibold underline hover:no-underline shrink-0"
+            >
+              Fechar aviso
+            </button>
+          </div>
+        )}
+
         {/* Super Admin Email Verification Helper Banner */}
         {needsAdminVerification && (
           <div className="flex flex-col gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -910,6 +945,15 @@ export default function App() {
               onDeleteItem={handleDeleteItem}
               onLoadLevelSuggestions={handleLoadLevelSuggestions}
               onClearList={handleClearList}
+              onSendOrderToSpreadsheet={(): Promise<SendOrderResult> =>
+                sendListToOrdersDatabase({
+                  currentUser: effectiveAccount,
+                  activeList,
+                  discountPercent,
+                  orders,
+                })
+              }
+              onOpenSpreadsheet={() => setActiveTab('database')}
             />
           </>
         )}
