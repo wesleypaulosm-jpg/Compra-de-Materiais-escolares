@@ -164,6 +164,41 @@
       },
       "required": ["ownerId", "activeListId", "lists", "discountConfig", "updatedAt"]
     },
+    "SharedWorkspace": {
+      "title": "SharedWorkspace",
+      "description": "Shared real-time collective lists and discount settings synchronized across administrators.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeListId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "lists": {
+          "type": "array"
+        },
+        "discountConfig": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "updatedBy", "activeListId", "lists", "discountConfig", "updatedAt"]
+    },
     "UserInvite": {
       "title": "UserInvite",
       "description": "Pre-registered user invitation created by the full administrator so the user receives their assigned role on first sign-in.",
@@ -220,6 +255,10 @@
     "/workspaces/{userId}": {
       "schema": { "$ref": "#/entities/UserWorkspace" },
       "description": "User-scoped persisted stationery lists and discount tier preferences."
+    },
+    "/shared_workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/SharedWorkspace" },
+      "description": "Shared collective stationery lists and discount preferences synced in real time across administrators."
     }
   }
 }

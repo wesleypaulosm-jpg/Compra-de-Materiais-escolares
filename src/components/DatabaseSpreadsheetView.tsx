@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteDoc,
   doc,
@@ -93,17 +93,40 @@ function SpreadsheetCellInput({
 }: SpreadsheetCellInputProps) {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => String(value));
+  const lastCommittedRef = useRef<string>(String(value));
+  const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!focused) {
-      setDraft(String(value));
+      const str = String(value);
+      setDraft(str);
+      lastCommittedRef.current = str;
     }
   }, [value, focused]);
 
-  const commitIfChanged = () => {
-    if (draft !== String(value)) {
-      onCommit(draft);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const commitValue = (nextVal: string) => {
+    if (nextVal !== lastCommittedRef.current) {
+      lastCommittedRef.current = nextVal;
+      onCommit(nextVal);
     }
+  };
+
+  const handleChange = (nextVal: string) => {
+    setDraft(nextVal);
+    if (timerRef.current) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      commitValue(nextVal);
+    }, 350);
   };
 
   return (
@@ -116,10 +139,13 @@ function SpreadsheetCellInput({
       placeholder={placeholder}
       aria-label={ariaLabel}
       onFocus={() => setFocused(true)}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => handleChange(e.target.value)}
       onBlur={() => {
+        if (timerRef.current) {
+          window.clearTimeout(timerRef.current);
+        }
         setFocused(false);
-        commitIfChanged();
+        commitValue(draft);
       }}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {

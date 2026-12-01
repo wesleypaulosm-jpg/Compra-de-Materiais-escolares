@@ -115,6 +115,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSharedWorkspace(data) {
+      return data.keys().hasAll(['id', 'updatedBy', 'activeListId', 'lists', 'discountConfig', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'updatedBy', 'activeListId', 'lists', 'discountConfig', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.updatedBy)
+        && data.activeListId is string && data.activeListId.size() >= 1 && data.activeListId.size() <= 128
+        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 12
+        && data.lists[0] is map
+        && data.discountConfig is map
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (
         request.auth.uid == userId || isAnyAdmin()
@@ -272,6 +284,18 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().updatedAt == request.time;
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /shared_workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isValidId(workspaceId) && isAnyAdmin();
+      allow create, update: if isSignedIn()
+        && isValidId(workspaceId)
+        && isAnyAdmin()
+        && isValidSharedWorkspace(incoming())
+        && incoming().id == workspaceId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdminPleno() && isValidId(workspaceId);
     }
   }
 }

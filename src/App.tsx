@@ -10,6 +10,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
+  getDocsFromServer,
   onSnapshot,
   orderBy,
   query,
@@ -18,7 +20,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Check, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
 import { AuthPage } from './components/AuthPage';
 import { ConsolidatedOrderView } from './components/ConsolidatedOrderView';
 import { DatabaseSpreadsheetView } from './components/DatabaseSpreadsheetView';
@@ -129,6 +131,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('lists');
   const [copied, setCopied] = useState(false);
   const [verificationSent, setVerificationSent] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [syncDone, setSyncDone] = useState(false);
 
   const workspaceLoadedRef = useRef(false);
   const lastSyncedWorkspaceJsonRef = useRef<string>('');
@@ -342,15 +346,27 @@ export default function App() {
     };
   }, [firebaseUser, userAccount]);
 
-  // Real-time listener for current user's workspace (syncs immediately across Netlify/devices)
+  const isSharedAdminWorkspace = Boolean(
+    userAccount &&
+      userAccount.active &&
+      (userAccount.role === 'admin_pleno' ||
+        userAccount.role === 'admin_secundario')
+  );
+
+  // Real-time listener for shared admin workspace OR user's personal workspace
   useEffect(() => {
-    if (!firebaseUser) return;
-    const wsPath = `workspaces/${firebaseUser.uid}`;
-    const wsRef = doc(db, 'workspaces', firebaseUser.uid);
+    if (!firebaseUser || !userAccount) return;
+
+    const wsPath = isSharedAdminWorkspace
+      ? 'shared_workspaces/coletiva'
+      : `workspaces/${firebaseUser.uid}`;
+    const wsRef = isSharedAdminWorkspace
+      ? doc(db, 'shared_workspaces', 'coletiva')
+      : doc(db, 'workspaces', firebaseUser.uid);
 
     const unsub = onSnapshot(
       wsRef,
-      (wsSnap) => {
+      async (wsSnap) => {
         if (wsSnap.exists()) {
           const data = wsSnap.data();
           if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
@@ -368,7 +384,37 @@ export default function App() {
               setState(incomingState);
             }
           }
+          workspaceLoadedRef.current = true;
+          return;
         }
+
+        // If shared admin workspace does not exist yet, seed once from personal workspace if present
+        if (isSharedAdminWorkspace) {
+          try {
+            const personalSnap = await getDoc(doc(db, 'workspaces', firebaseUser.uid));
+            if (personalSnap.exists()) {
+              const pData = personalSnap.data();
+              if (Array.isArray(pData.lists) && pData.lists.length > 0 && pData.discountConfig) {
+                const seededState: PersistedState = {
+                  lists: pData.lists as GradeList[],
+                  activeListId: String(pData.activeListId || pData.lists[0].id),
+                  discountConfig: pData.discountConfig as DiscountConfig,
+                };
+                lastSyncedWorkspaceJsonRef.current = JSON.stringify(seededState);
+                setState(seededState);
+                await setDoc(wsRef, {
+                  id: 'coletiva',
+                  updatedBy: firebaseUser.uid,
+                  ...seededState,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+          } catch {
+            // Non-blocking seed fallback
+          }
+        }
+
         workspaceLoadedRef.current = true;
       },
       (err) => {
@@ -378,7 +424,7 @@ export default function App() {
     );
 
     return () => unsub();
-  }, [firebaseUser]);
+  }, [firebaseUser, userAccount, isSharedAdminWorkspace]);
 
   // Persist state locally + immediate real-time sync to Firestore workspace
   useEffect(() => {
@@ -388,7 +434,7 @@ export default function App() {
       // Ignore storage quota errors
     }
 
-    if (!firebaseUser || !workspaceLoadedRef.current) return;
+    if (!firebaseUser || !userAccount || !workspaceLoadedRef.current) return;
 
     const boundedLists = state.lists.slice(0, 12).map((l) => ({
       ...l,
@@ -413,14 +459,24 @@ export default function App() {
 
     syncTimerRef.current = window.setTimeout(() => {
       lastSyncedWorkspaceJsonRef.current = payloadJson;
-      const wsRef = doc(db, 'workspaces', firebaseUser.uid);
-      setDoc(wsRef, {
-        ownerId: firebaseUser.uid,
-        ...payloadState,
-        updatedAt: serverTimestamp(),
-      }).catch((err) => {
-        console.error('Erro ao sincronizar workspace:', err);
-      });
+      if (isSharedAdminWorkspace) {
+        setDoc(doc(db, 'shared_workspaces', 'coletiva'), {
+          id: 'coletiva',
+          updatedBy: firebaseUser.uid,
+          ...payloadState,
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          console.error('Erro ao sincronizar workspace compartilhado:', err);
+        });
+      } else {
+        setDoc(doc(db, 'workspaces', firebaseUser.uid), {
+          ownerId: firebaseUser.uid,
+          ...payloadState,
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          console.error('Erro ao sincronizar workspace:', err);
+        });
+      }
     }, 150);
 
     return () => {
@@ -428,7 +484,7 @@ export default function App() {
         window.clearTimeout(syncTimerRef.current);
       }
     };
-  }, [state, firebaseUser]);
+  }, [state, firebaseUser, userAccount, isSharedAdminWorkspace]);
 
   const activeList = useMemo(
     () =>
@@ -680,7 +736,80 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={syncingNow}
+              onClick={async () => {
+                if (!firebaseUser || !userAccount) return;
+                setSyncingNow(true);
+                setSyncDone(false);
+                try {
+                  const wsRef = isSharedAdminWorkspace
+                    ? doc(db, 'shared_workspaces', 'coletiva')
+                    : doc(db, 'workspaces', firebaseUser.uid);
+                  const wsSnap = await getDocFromServer(wsRef);
+                  if (wsSnap.exists()) {
+                    const data = wsSnap.data();
+                    if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+                      const incomingState: PersistedState = {
+                        lists: data.lists as GradeList[],
+                        activeListId: String(data.activeListId || data.lists[0].id),
+                        discountConfig: data.discountConfig as DiscountConfig,
+                      };
+                      lastSyncedWorkspaceJsonRef.current = JSON.stringify(incomingState);
+                      setState(incomingState);
+                    }
+                  }
+
+                  const isAdmin =
+                    userAccount.role === 'admin_pleno' ||
+                    userAccount.role === 'admin_secundario';
+                  const ordersQuery = isAdmin
+                    ? query(collection(db, 'orders'), orderBy('createdAt', 'desc'))
+                    : query(
+                        collection(db, 'orders'),
+                        where('ownerId', '==', firebaseUser.uid)
+                      );
+                  const ordersSnap = await getDocsFromServer(ordersQuery);
+                  const rows = ordersSnap.docs
+                    .map((d) => d.data() as SpreadsheetOrder)
+                    .sort((a, b) => {
+                      const getMs = (ts: unknown): number => {
+                        if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+                          return (ts as { toMillis: () => number }).toMillis();
+                        }
+                        return 0;
+                      };
+                      return getMs(b.createdAt) - getMs(a.createdAt);
+                    });
+                  setOrders(rows);
+                  setSyncDone(true);
+                  setTimeout(() => setSyncDone(false), 2500);
+                } catch (err) {
+                  console.error('Erro ao sincronizar manualmente:', err);
+                } finally {
+                  setSyncingNow(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-60 whitespace-nowrap"
+            >
+              {syncDone ? (
+                <>
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Sincronizado</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${syncingNow ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{syncingNow ? 'Sincronizando...' : 'Sincronizar agora'}</span>
+                </>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={toggleTheme}
