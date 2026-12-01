@@ -66,9 +66,7 @@ function parseOrderSummaryItems(summary: string): {
 }
 
 export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
-  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>(() =>
-    orders.map((o) => o.id)
-  );
+  const [deselectedOrderIds, setDeselectedOrderIds] = useState<string[]>([]);
   const [selectedListIds, setSelectedListIds] = useState<string[]>(() =>
     orders.length === 0 ? lists.map((l) => l.id) : []
   );
@@ -81,8 +79,11 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
   const [copiedQuote, setCopiedQuote] = useState(false);
 
   const validSelectedOrderIds = useMemo(
-    () => selectedOrderIds.filter((id) => orders.some((o) => o.id === id)),
-    [selectedOrderIds, orders]
+    () =>
+      orders
+        .filter((o) => !deselectedOrderIds.includes(o.id))
+        .map((o) => o.id),
+    [orders, deselectedOrderIds]
   );
 
   const validSelectedListIds = useMemo(
@@ -101,7 +102,7 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
   );
 
   const toggleOrder = (id: string) => {
-    setSelectedOrderIds((prev) =>
+    setDeselectedOrderIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   };
@@ -394,7 +395,7 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedOrderIds(orders.map((o) => o.id))}
+                  onClick={() => setDeselectedOrderIds([])}
                   className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
                 >
                   Selecionar todos
@@ -402,7 +403,7 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
                 <span className="text-slate-300 dark:text-slate-700">·</span>
                 <button
                   type="button"
-                  onClick={() => setSelectedOrderIds([])}
+                  onClick={() => setDeselectedOrderIds(orders.map((o) => o.id))}
                   className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
                 >
                   Limpar

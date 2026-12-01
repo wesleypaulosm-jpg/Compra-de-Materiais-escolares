@@ -39,10 +39,10 @@ import {
   UserRole,
 } from '../types/stationery';
 import {
-  calculateListSummary,
   formatBRL,
   formatNumber,
 } from '../utils/calculations';
+import { aggregateOrdersByGradeLevel } from '../utils/orderAggregation';
 
 interface DatabaseSpreadsheetViewProps {
   currentUser: UserAccount;
@@ -215,6 +215,13 @@ export function DatabaseSpreadsheetView({
       { people: 0, units: 0, final: 0 }
     );
   }, [filteredOrders]);
+
+  const aggregatedByLevel = useMemo(
+    () => (isAnyAdmin ? aggregateOrdersByGradeLevel(orders) : []),
+    [isAnyAdmin, orders]
+  );
+
+  const [expandedLevelKey, setExpandedLevelKey] = useState<string | null>(null);
 
   const showTempFeedback = (msg: string) => {
     setErrorMsg('');
@@ -535,7 +542,9 @@ export function DatabaseSpreadsheetView({
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Planilha e Banco de Dados Coletivo
+            {isAnyAdmin
+              ? 'Planilha e Banco de Dados Coletivo'
+              : 'Meus Pedidos Enviados'}
           </h2>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
             <span className="font-semibold text-slate-900 dark:text-slate-200">
@@ -548,6 +557,11 @@ export function DatabaseSpreadsheetView({
               {ROLE_LABELS[currentUser.role]}
             </span>
           </div>
+          {!isAnyAdmin && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Você visualiza apenas os seus próprios pedidos. Ao enviar, eles são somados automaticamente ao painel dos administradores.
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -629,6 +643,134 @@ export function DatabaseSpreadsheetView({
       {/* TAB 1: ORDERS SPREADSHEET */}
       {subTab === 'orders' && (
         <div className="space-y-4">
+          {/* Admin-only Real-Time Aggregation by Grade Level */}
+          {isAnyAdmin && (
+            <section
+              aria-label="Agregado em tempo real por nível escolar"
+              className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden"
+            >
+              <div className="flex flex-col gap-1 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Agregado por Nível Escolar (Exclusivo Administradores)
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Todos os pedidos enviados por usuários via navegador ou celular são somados aqui em tempo real por nível.
+                  </p>
+                </div>
+                <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 shrink-0">
+                  {orders.length} {orders.length === 1 ? 'pedido recebido' : 'pedidos recebidos'}
+                </span>
+              </div>
+
+              {aggregatedByLevel.length === 0 ? (
+                <p className="px-4 py-5 text-xs text-slate-500 dark:text-slate-400">
+                  Ainda não há pedidos enviados pelos usuários para agregar por nível escolar.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
+                    {aggregatedByLevel.map((lvl) => {
+                      const isExpanded = expandedLevelKey === lvl.levelKey;
+                      return (
+                        <div
+                          key={lvl.levelKey}
+                          className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                              {lvl.levelName}
+                            </span>
+                            <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 shrink-0">
+                              {lvl.ordersCount} {lvl.ordersCount === 1 ? 'pedido' : 'pedidos'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div>
+                              <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                                Pessoas
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                                {formatNumber(lvl.peopleCount)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                                Unidades
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                                {formatNumber(lvl.unitsCount)}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-800 pt-2">
+                            <span className="font-mono text-sm font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                              {formatBRL(lvl.totalFinalPrice)}
+                            </span>
+                            {lvl.items.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedLevelKey(isExpanded ? null : lvl.levelKey)
+                                }
+                                className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                              >
+                                {isExpanded
+                                  ? 'Ocultar itens'
+                                  : `Ver itens (${lvl.items.length})`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {expandedLevelKey && (
+                    (() => {
+                      const activeLvl = aggregatedByLevel.find(
+                        (l) => l.levelKey === expandedLevelKey
+                      );
+                      if (!activeLvl) return null;
+                      return (
+                        <div className="bg-slate-50/70 dark:bg-slate-950/40 px-4 py-3.5 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                              Itens somados em {activeLvl.levelName} ({activeLvl.items.length} tipos)
+                            </h4>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedLevelKey(null)}
+                              className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            >
+                              Fechar
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                            {activeLvl.items.map((it) => (
+                              <div
+                                key={it.key}
+                                className="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                              >
+                                <span className="truncate text-slate-800 dark:text-slate-200">
+                                  {it.name}
+                                  {it.brand !== 'Sem marca' ? ` (${it.brand})` : ''}
+                                </span>
+                                <span className="font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 shrink-0">
+                                  {formatNumber(it.totalQuantity)} {it.unitLabel}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Filter Bar */}
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
@@ -773,7 +915,7 @@ export function DatabaseSpreadsheetView({
 
                           {/* Nível */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {canEditRow ? (
+                            {isAnyAdmin ? (
                               <select
                                 value={order.levelKey}
                                 onChange={(e) =>
@@ -802,7 +944,7 @@ export function DatabaseSpreadsheetView({
 
                           {/* Turma / Lista */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {canEditRow ? (
+                            {isAnyAdmin ? (
                               <SpreadsheetCellInput
                                 value={order.levelLabel}
                                 onCommit={(val) =>

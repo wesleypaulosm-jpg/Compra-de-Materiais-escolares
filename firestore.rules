@@ -287,7 +287,7 @@ service cloud.firestore {
     }
 
     match /shared_workspaces/{workspaceId} {
-      allow get: if isSignedIn() && isValidId(workspaceId) && isAnyAdmin();
+      allow get: if isSignedIn() && isValidId(workspaceId) && (workspaceId == 'coletiva' || isAnyAdmin());
       allow create, update: if isSignedIn()
         && isValidId(workspaceId)
         && isAnyAdmin()

@@ -1,20 +1,41 @@
 import { useMemo, useState } from 'react';
 import { Download, Printer, User, Users } from 'lucide-react';
 import { GRADE_LEVEL_META } from '../data/catalog';
-import { GradeList } from '../types/stationery';
+import { GradeList, SpreadsheetOrder } from '../types/stationery';
 import {
   calculateListSummary,
   formatBRL,
   formatNumber,
 } from '../utils/calculations';
+import { aggregateOrdersByGradeLevel } from '../utils/orderAggregation';
 
 interface ReportViewProps {
   lists: GradeList[];
+  orders?: SpreadsheetOrder[];
   discountPercent: number;
 }
 
-export function ReportView({ lists, discountPercent }: ReportViewProps) {
+export function ReportView({ lists, orders = [], discountPercent }: ReportViewProps) {
   const [selectedListFilter, setSelectedListFilter] = useState<string>('all');
+
+  const aggregatedOrdersByLevel = useMemo(
+    () => aggregateOrdersByGradeLevel(orders),
+    [orders]
+  );
+
+  const ordersGrandTotals = useMemo(
+    () =>
+      orders.reduce(
+        (acc, o) => {
+          acc.people += o.peopleCount || 0;
+          acc.units += o.unitsCount || 0;
+          acc.final += o.finalTotalPrice || 0;
+          return acc;
+        },
+        { people: 0, units: 0, final: 0 }
+      ),
+    [orders]
+  );
 
   const listSummaries = useMemo(
     () =>
@@ -139,6 +160,64 @@ export function ReportView({ lists, discountPercent }: ReportViewProps) {
         totals.groupFinal.toFixed(2).replace('.', ','),
       ].join(';')
     );
+
+    if (orders.length > 0) {
+      lines.push('');
+      lines.push('PEDIDOS RECEBIDOS DOS USUARIOS - VALORES INDIVIDUAIS');
+      lines.push(
+        [
+          'Responsavel',
+          'Nivel Escolar',
+          'Turma / Lista',
+          'Pessoas',
+          'Unidades Totais',
+          'Valor Unitario p/ Pessoa (R$)',
+          'Valor Total do Pedido (R$)',
+        ]
+          .map(escape)
+          .join(';')
+      );
+      for (const o of orders) {
+        lines.push(
+          [
+            escape(o.ownerName),
+            escape(GRADE_LEVEL_META[o.levelKey]?.shortName || o.levelKey),
+            escape(o.levelLabel),
+            o.peopleCount,
+            o.unitsCount,
+            o.unitListPrice.toFixed(2).replace('.', ','),
+            o.finalTotalPrice.toFixed(2).replace('.', ','),
+          ].join(';')
+        );
+      }
+
+      lines.push('');
+      lines.push('PEDIDOS RECEBIDOS DOS USUARIOS - AGREGADO EM GRUPO POR NIVEL');
+      lines.push(
+        [
+          'Nivel Escolar',
+          'Qtd Pedidos',
+          'Pessoas no Nivel',
+          'Total Unidades',
+          'Media p/ Pessoa (R$)',
+          'Total Agregado do Nivel (R$)',
+        ]
+          .map(escape)
+          .join(';')
+      );
+      for (const lvl of aggregatedOrdersByLevel) {
+        lines.push(
+          [
+            escape(lvl.levelName),
+            lvl.ordersCount,
+            lvl.peopleCount,
+            lvl.unitsCount,
+            lvl.averagePerPerson.toFixed(2).replace('.', ','),
+            lvl.totalFinalPrice.toFixed(2).replace('.', ','),
+          ].join(';')
+        );
+      }
+    }
 
     const csv = lines.join('\n');
     const blob = new Blob(['\uFEFF' + csv], {
@@ -397,6 +476,55 @@ export function ReportView({ lists, discountPercent }: ReportViewProps) {
             })}
           </div>
         </div>
+
+        {/* Received Orders by Individual Participant & List */}
+        {orders.length > 0 && (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                Pedidos individuais recebidos dos usuários ({orders.length})
+              </h4>
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+              <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 font-semibold text-slate-600 dark:text-slate-300">
+                    <th className="py-2.5 pl-4 pr-3">Responsável</th>
+                    <th className="py-2.5 px-3">Nível Escolar</th>
+                    <th className="py-2.5 px-3">Lista / Turma</th>
+                    <th className="py-2.5 px-3 text-right">Pessoas</th>
+                    <th className="py-2.5 px-3 text-right">Unidades</th>
+                    <th className="py-2.5 pl-3 pr-4 text-right">Valor Indiv. p/ Pessoa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {orders.map((o) => (
+                    <tr key={o.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                      <td className="py-2.5 pl-4 pr-3 font-medium text-slate-900 dark:text-slate-100">
+                        {o.ownerName}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400">
+                        {GRADE_LEVEL_META[o.levelKey]?.shortName || o.levelKey}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-800 dark:text-slate-200">
+                        {o.levelLabel}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {o.peopleCount}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {formatNumber(o.unitsCount)}
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {formatBRL(o.unitListPrice)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* CAMPO 2: Valores em Grupo por Listas */}
@@ -498,6 +626,82 @@ export function ReportView({ lists, discountPercent }: ReportViewProps) {
             </tfoot>
           </table>
         </div>
+
+        {/* Aggregated Group Totals by Grade Level from User Submissions */}
+        {orders.length > 0 && (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-emerald-50/40 dark:bg-emerald-950/20 p-5 space-y-3">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                Agregado em grupo por nível escolar (Pedidos enviados pelos usuários)
+              </h4>
+              <span className="font-mono text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                {orders.length} {orders.length === 1 ? 'pedido' : 'pedidos'} ·{' '}
+                {formatNumber(ordersGrandTotals.people)}{' '}
+                {ordersGrandTotals.people === 1 ? 'pessoa' : 'pessoas'}
+              </span>
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <table className="w-full min-w-[680px] border-collapse text-left text-xs sm:text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    <th className="py-3 pl-4 pr-3">Nível Escolar</th>
+                    <th className="py-3 px-3 text-right">Pedidos</th>
+                    <th className="py-3 px-3 text-right">Pessoas</th>
+                    <th className="py-3 px-3 text-right">Total Unidades</th>
+                    <th className="py-3 px-3 text-right">Média / Pessoa</th>
+                    <th className="py-3 pl-3 pr-4 text-right">Valor Agregado</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {aggregatedOrdersByLevel.map((lvl) => (
+                    <tr key={lvl.levelKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                      <td className="py-3 pl-4 pr-3 font-semibold text-slate-900 dark:text-slate-100">
+                        {lvl.levelName}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {lvl.ordersCount}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {formatNumber(lvl.peopleCount)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {formatNumber(lvl.unitsCount)} un
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                        {formatBRL(lvl.averagePerPerson)}
+                      </td>
+                      <td className="py-3 pl-3 pr-4 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                        {formatBRL(lvl.totalFinalPrice)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/80 font-semibold">
+                    <td className="py-3 pl-4 pr-3 text-slate-900 dark:text-slate-100">
+                      Total Geral Recebido
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {orders.length}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(ordersGrandTotals.people)}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(ordersGrandTotals.units)} un
+                    </td>
+                    <td className="py-3 px-3 text-right text-slate-500 dark:text-slate-400 font-normal">
+                      —
+                    </td>
+                    <td className="py-3 pl-3 pr-4 text-right font-mono text-base font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                      {formatBRL(ordersGrandTotals.final)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

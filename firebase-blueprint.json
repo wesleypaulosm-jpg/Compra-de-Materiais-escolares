@@ -258,7 +258,7 @@
     },
     "/shared_workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/SharedWorkspace" },
-      "description": "Shared collective stationery lists and discount preferences synced in real time across administrators."
+      "description": "Shared collective stationery lists and discount preferences defined by administrators (readable by all signed-in users for 'coletiva', writable only by admins)."
     }
   }
 }

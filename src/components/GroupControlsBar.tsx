@@ -14,13 +14,14 @@ interface GroupControlsBarProps {
   activeListId: string;
   discountPercent: number;
   discountConfig: DiscountConfig;
+  isAdmin?: boolean;
   onSelectList: (id: string) => void;
   onAddList: (levelKey: GradeLevelKey) => void;
   onRemoveList: (id: string) => void;
   onChangeLevelKey: (listId: string, levelKey: GradeLevelKey, applyPreset: boolean) => void;
   onChangeLevelLabel: (listId: string, label: string) => void;
   onChangePeopleCount: (listId: string, count: number) => void;
-  onOpenDiscounts: () => void;
+  onOpenDiscounts?: () => void;
 }
 
 export function GroupControlsBar({
@@ -28,6 +29,7 @@ export function GroupControlsBar({
   activeListId,
   discountPercent,
   discountConfig,
+  isAdmin = false,
   onSelectList,
   onAddList,
   onRemoveList,
@@ -89,21 +91,23 @@ export function GroupControlsBar({
           })}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              const usedKeys = new Set(lists.map((l) => l.levelKey));
-              const nextOrder: GradeLevelKey[] = ['infantil', 'fund1', 'fund2', 'medio', 'personalizado'];
-              const available = nextOrder.find((k) => !usedKeys.has(k)) ?? 'personalizado';
-              onAddList(available);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-          >
-            <Plus className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
-            <span>Adicionar outro nível</span>
-          </button>
-        </div>
+        {isAdmin && (
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const usedKeys = new Set(lists.map((l) => l.levelKey));
+                const nextOrder: GradeLevelKey[] = ['infantil', 'fund1', 'fund2', 'medio', 'personalizado'];
+                const available = nextOrder.find((k) => !usedKeys.has(k)) ?? 'personalizado';
+                onAddList(available);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <Plus className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+              <span>Adicionar outro nível</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main Configuration & Live Totals Surface */}
@@ -118,20 +122,29 @@ export function GroupControlsBar({
             >
               Nível escolar da criança
             </label>
-            <select
-              id="grade-level-select"
-              value={activeList.levelKey}
-              onChange={(e) =>
-                onChangeLevelKey(activeList.id, e.target.value as GradeLevelKey, true)
-              }
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-            >
-              {(Object.keys(GRADE_LEVEL_META) as GradeLevelKey[]).map((key) => (
-                <option key={key} value={key}>
-                  {GRADE_LEVEL_META[key].name}
-                </option>
-              ))}
-            </select>
+            {isAdmin ? (
+              <select
+                id="grade-level-select"
+                value={activeList.levelKey}
+                onChange={(e) =>
+                  onChangeLevelKey(activeList.id, e.target.value as GradeLevelKey, true)
+                }
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              >
+                {(Object.keys(GRADE_LEVEL_META) as GradeLevelKey[]).map((key) => (
+                  <option key={key} value={key}>
+                    {GRADE_LEVEL_META[key].name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div
+                id="grade-level-select"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3.5 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-200"
+              >
+                {GRADE_LEVEL_META[activeList.levelKey]?.name || activeList.levelKey}
+              </div>
+            )}
           </div>
 
           {/* Nome da Lista / Turma */}
@@ -142,27 +155,36 @@ export function GroupControlsBar({
             >
               Nome da lista / série ou turma
             </label>
-            <div className="flex items-center gap-2">
-              <input
+            {isAdmin ? (
+              <div className="flex items-center gap-2">
+                <input
+                  id="grade-label-input"
+                  type="text"
+                  value={activeList.levelLabel}
+                  onChange={(e) => onChangeLevelLabel(activeList.id, e.target.value)}
+                  placeholder="Ex: 3º Ano B — Manhã"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                />
+                {lists.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveList(activeList.id)}
+                    title="Remover este nível do grupo"
+                    aria-label="Remover este nível do grupo"
+                    className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 transition-colors hover:border-red-200 dark:hover:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div
                 id="grade-label-input"
-                type="text"
-                value={activeList.levelLabel}
-                onChange={(e) => onChangeLevelLabel(activeList.id, e.target.value)}
-                placeholder="Ex: 3º Ano B — Manhã"
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-              />
-              {lists.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => onRemoveList(activeList.id)}
-                  title="Remover este nível do grupo"
-                  aria-label="Remover este nível do grupo"
-                  className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 transition-colors hover:border-red-200 dark:hover:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
-                </button>
-              )}
-            </div>
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3.5 py-2.5 text-sm font-semibold text-slate-900 dark:text-slate-100"
+              >
+                {activeList.levelLabel}
+              </div>
+            )}
           </div>
 
           {/* Quantidade de Pessoas */}
@@ -174,7 +196,7 @@ export function GroupControlsBar({
               >
                 Quantidade de pessoas neste nível
               </label>
-              {lists.length > 1 && (
+              {isAdmin && lists.length > 1 && (
                 <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   Total grupo: {totalPeopleAllLists}
                 </span>
@@ -234,13 +256,15 @@ export function GroupControlsBar({
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                 Desconto coletivo ativo
               </span>
-              <button
-                type="button"
-                onClick={onOpenDiscounts}
-                className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
-              >
-                Ajustar faixas
-              </button>
+              {onOpenDiscounts && (
+                <button
+                  type="button"
+                  onClick={onOpenDiscounts}
+                  className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Ajustar faixas
+                </button>
+              )}
             </div>
             <div className="mt-1.5 flex items-baseline gap-2">
               <span className="font-mono text-2xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
@@ -276,7 +300,7 @@ export function GroupControlsBar({
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               {activeSummary.activeItemsCount} tipos · {activeSummary.unitsPerChild} un/criança
-              {lists.length > 1 ? ` · ${formatNumber(grandTotalUnits)} total` : ''}
+              {isAdmin && lists.length > 1 ? ` · ${formatNumber(grandTotalUnits)} total` : ''}
             </p>
           </div>
 
@@ -307,7 +331,7 @@ export function GroupControlsBar({
           {/* Metric 4: Valor Final Total */}
           <div className="bg-slate-50/70 dark:bg-slate-800/40 p-5 rounded-b-xl lg:rounded-bl-none lg:rounded-br-xl">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              {lists.length > 1
+              {isAdmin && lists.length > 1
                 ? `Valor final do grupo (${totalPeopleAllLists} pessoas)`
                 : `Valor final da lista (${activeList.peopleCount} ${
                     activeList.peopleCount === 1 ? 'pessoa' : 'pessoas'
@@ -315,15 +339,15 @@ export function GroupControlsBar({
             </span>
             <div className="mt-1.5 flex items-baseline gap-2">
               <span className="font-mono text-2xl font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                {formatBRL(lists.length > 1 ? grandTotalFinal : activeSummary.groupFinalTotal)}
+                {formatBRL(isAdmin && lists.length > 1 ? grandTotalFinal : activeSummary.groupFinalTotal)}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-              {grandSavings > 0 ? (
+              {(isAdmin && lists.length > 1 ? grandSavings : activeSummary.groupSavings) > 0 ? (
                 <>
                   Economia total:{' '}
                   <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                    {formatBRL(lists.length > 1 ? grandSavings : activeSummary.groupSavings)}
+                    {formatBRL(isAdmin && lists.length > 1 ? grandSavings : activeSummary.groupSavings)}
                   </span>
                 </>
               ) : (

@@ -1,5 +1,5 @@
 import { Check, Copy, Download, Printer } from 'lucide-react';
-import { GradeList } from '../types/stationery';
+import { GradeList, SpreadsheetOrder } from '../types/stationery';
 import {
   buildConsolidatedItems,
   buildCSVExport,
@@ -7,9 +7,14 @@ import {
   formatBRL,
   formatNumber,
 } from '../utils/calculations';
+import {
+  aggregateAllOrderItems,
+  aggregateOrdersByGradeLevel,
+} from '../utils/orderAggregation';
 
 interface ConsolidatedOrderViewProps {
   lists: GradeList[];
+  orders?: SpreadsheetOrder[];
   discountPercent: number;
   onCopySummary: () => void;
   copied: boolean;
@@ -18,6 +23,7 @@ interface ConsolidatedOrderViewProps {
 
 export function ConsolidatedOrderView({
   lists,
+  orders = [],
   discountPercent,
   onCopySummary,
   copied,
@@ -25,6 +31,13 @@ export function ConsolidatedOrderView({
 }: ConsolidatedOrderViewProps) {
   const summaries = lists.map((l) => calculateListSummary(l, discountPercent));
   const consolidatedRows = buildConsolidatedItems(lists, discountPercent);
+
+  const aggregatedOrdersByLevel = aggregateOrdersByGradeLevel(orders);
+  const aggregatedOrderItems = aggregateAllOrderItems(orders);
+  const totalOrderCount = orders.length;
+  const totalOrderPeople = orders.reduce((acc, o) => acc + (o.peopleCount || 0), 0);
+  const totalOrderUnits = orders.reduce((acc, o) => acc + (o.unitsCount || 0), 0);
+  const totalOrderFinal = orders.reduce((acc, o) => acc + (o.finalTotalPrice || 0), 0);
 
   const totalPeople = summaries.reduce((acc, s) => acc + s.peopleCount, 0);
   const totalUnits = summaries.reduce((acc, s) => acc + s.totalPhysicalUnits, 0);
@@ -101,6 +114,140 @@ export function ConsolidatedOrderView({
           </button>
         </div>
       </div>
+
+      {/* Real-time Aggregated Orders from All Users by Grade Level (Admin Only) */}
+      {orders.length > 0 && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="flex flex-col gap-1 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Pedidos Recebidos dos Usuários — Agregado por Nível Escolar
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Soma automática em tempo real de todos os pedidos enviados pelos participantes via navegador ou celular.
+                </p>
+              </div>
+              <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 shrink-0">
+                {totalOrderCount} {totalOrderCount === 1 ? 'pedido' : 'pedidos'} · {totalOrderPeople}{' '}
+                {totalOrderPeople === 1 ? 'pessoa' : 'pessoas'}
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[640px] border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    <th className="py-3 pl-5 pr-3">Nível Escolar</th>
+                    <th className="py-3 px-3 text-right">Pedidos</th>
+                    <th className="py-3 px-3 text-right">Pessoas</th>
+                    <th className="py-3 px-3 text-right">Total Unidades</th>
+                    <th className="py-3 px-3 text-right">Média / Pessoa</th>
+                    <th className="py-3 pl-3 pr-5 text-right">Total Agregado</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                  {aggregatedOrdersByLevel.map((lvl) => (
+                    <tr key={lvl.levelKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                      <td className="py-3.5 pl-5 pr-3 font-semibold text-slate-900 dark:text-slate-100">
+                        {lvl.levelName}
+                      </td>
+                      <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {lvl.ordersCount}
+                      </td>
+                      <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {formatNumber(lvl.peopleCount)}
+                      </td>
+                      <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {formatNumber(lvl.unitsCount)} un
+                      </td>
+                      <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                        {formatBRL(lvl.averagePerPerson)}
+                      </td>
+                      <td className="py-3.5 pl-3 pr-5 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                        {formatBRL(lvl.totalFinalPrice)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/80 text-sm font-semibold">
+                    <td className="py-3.5 pl-5 pr-3 text-slate-900 dark:text-slate-100">
+                      Total Geral dos Pedidos Recebidos
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {totalOrderCount}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(totalOrderPeople)}
+                    </td>
+                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(totalOrderUnits)} un
+                    </td>
+                    <td className="py-3.5 px-3 text-right text-slate-500 dark:text-slate-400 font-normal">
+                      —
+                    </td>
+                    <td className="py-3.5 pl-3 pr-5 text-right font-mono text-base font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                      {formatBRL(totalOrderFinal)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {aggregatedOrderItems.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+              <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Itens Somados de Todos os Pedidos Recebidos
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Quantidades totais consolidadas em todos os níveis escolares enviados pelos usuários.
+                  </p>
+                </div>
+                <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                  {aggregatedOrderItems.length} itens
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[600px] border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      <th className="py-3 pl-5 pr-3">Material & Níveis</th>
+                      <th className="py-3 px-3">Marca</th>
+                      <th className="py-3 pl-3 pr-5 text-right">Qtd. Total Somada</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                    {aggregatedOrderItems.map((row) => (
+                      <tr key={row.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                        <td className="py-3 pl-5 pr-3">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {row.name}
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            {row.levelsBreakdown
+                              .map((l) => `${l.levelName}: ${formatNumber(l.quantity)} ${row.unitLabel}`)
+                              .join(' · ')}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-700 dark:text-slate-300">
+                          {row.brand}
+                        </td>
+                        <td className="py-3 pl-3 pr-5 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                          {formatNumber(row.totalQuantity)} {row.unitLabel}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Breakdown by Grade Level */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">

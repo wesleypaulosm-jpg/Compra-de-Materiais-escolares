@@ -116,6 +116,57 @@ function loadLocalState(): PersistedState {
   }
 }
 
+function mergeAdminTemplateWithUserWorkspace(
+  adminTemplate: PersistedState,
+  userWorkspace: PersistedState | null
+): PersistedState {
+  const userListById = new Map<string, GradeList>();
+  if (userWorkspace && Array.isArray(userWorkspace.lists)) {
+    for (const ul of userWorkspace.lists) {
+      userListById.set(ul.id, ul);
+    }
+  }
+
+  const mergedLists: GradeList[] = adminTemplate.lists.map((adminList) => {
+    const userList = userListById.get(adminList.id);
+    if (!userList) {
+      return {
+        ...adminList,
+        items: Array.isArray(adminList.items) ? adminList.items : [],
+      };
+    }
+
+    return {
+      id: adminList.id,
+      levelKey: adminList.levelKey,
+      levelLabel: adminList.levelLabel,
+      peopleCount:
+        typeof userList.peopleCount === 'number' &&
+        Number.isFinite(userList.peopleCount) &&
+        userList.peopleCount >= 1
+          ? Math.min(999, Math.round(userList.peopleCount))
+          : adminList.peopleCount,
+      items: Array.isArray(userList.items)
+        ? userList.items
+        : Array.isArray(adminList.items)
+        ? adminList.items
+        : [],
+    };
+  });
+
+  const candidateActiveId =
+    userWorkspace?.activeListId || adminTemplate.activeListId;
+  const activeListId = mergedLists.some((l) => l.id === candidateActiveId)
+    ? candidateActiveId
+    : mergedLists[0]?.id || 'default';
+
+  return {
+    lists: mergedLists,
+    activeListId,
+    discountConfig: adminTemplate.discountConfig,
+  };
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -144,6 +195,10 @@ export default function App() {
   const lastSyncedWorkspaceJsonRef = useRef<string>('');
   const syncTimerRef = useRef<number | null>(null);
   const pendingLocalSyncRef = useRef(false);
+  const adminTemplateRef = useRef<PersistedState | null>(null);
+  const userWorkspaceRef = useRef<PersistedState | null>(null);
+  const stateRef = useRef<PersistedState>(state);
+  stateRef.current = state;
 
   // Apply Light / Dark theme class on <html>
   useEffect(() => {
@@ -178,6 +233,8 @@ export default function App() {
         workspaceLoadedRef.current = false;
         lastSyncedWorkspaceJsonRef.current = '';
         pendingLocalSyncRef.current = false;
+        adminTemplateRef.current = null;
+        userWorkspaceRef.current = null;
         setAppSyncError('');
         if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
           window.history.replaceState(null, '', '/');
@@ -311,7 +368,36 @@ export default function App() {
       }
     );
 
-    return () => unsub();
+    const refreshOrdersFromServer = () => {
+      if (document.visibilityState === 'hidden') return;
+      getDocsFromServer(ordersQuery)
+        .then((snapshot) => {
+          const rows = snapshot.docs
+            .map((d) => d.data() as SpreadsheetOrder)
+            .sort((a, b) => {
+              const getMs = (ts: unknown): number => {
+                if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+                  return (ts as { toMillis: () => number }).toMillis();
+                }
+                return 0;
+              };
+              return getMs(b.createdAt) - getMs(a.createdAt);
+            });
+          setOrders(rows);
+        })
+        .catch(() => {
+          // Non-blocking background refresh
+        });
+    };
+
+    window.addEventListener('online', refreshOrdersFromServer);
+    document.addEventListener('visibilitychange', refreshOrdersFromServer);
+
+    return () => {
+      unsub();
+      window.removeEventListener('online', refreshOrdersFromServer);
+      document.removeEventListener('visibilitychange', refreshOrdersFromServer);
+    };
   }, [firebaseUser, userAccount]);
 
   // Real-time listener for Users & Invites list (only when Admin)
@@ -364,44 +450,40 @@ export default function App() {
         userAccount.role === 'admin_secundario')
   );
 
-  // Real-time listener for shared admin workspace OR user's personal workspace
+  // Real-time listener for shared admin workspace (admin read/write) OR admin-template + user personal workspace (regular user)
   useEffect(() => {
     if (!firebaseUser || !userAccount) return;
 
-    const wsPath = isSharedAdminWorkspace
-      ? 'shared_workspaces/coletiva'
-      : `workspaces/${firebaseUser.uid}`;
-    const wsRef = isSharedAdminWorkspace
-      ? doc(db, 'shared_workspaces', 'coletiva')
-      : doc(db, 'workspaces', firebaseUser.uid);
+    const sharedRef = doc(db, 'shared_workspaces', 'coletiva');
 
-    const unsub = onSnapshot(
-      wsRef,
-      async (wsSnap) => {
-        if (wsSnap.exists()) {
-          const data = wsSnap.data();
-          if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
-            const incomingState: PersistedState = {
-              lists: data.lists as GradeList[],
-              activeListId: String(data.activeListId || data.lists[0].id),
-              discountConfig: data.discountConfig as DiscountConfig,
-            };
-            const incomingJson = JSON.stringify(incomingState);
-            if (
-              !wsSnap.metadata.hasPendingWrites &&
-              !pendingLocalSyncRef.current &&
-              incomingJson !== lastSyncedWorkspaceJsonRef.current
-            ) {
-              lastSyncedWorkspaceJsonRef.current = incomingJson;
-              setState(incomingState);
+    if (isSharedAdminWorkspace) {
+      const wsPath = 'shared_workspaces/coletiva';
+      const unsub = onSnapshot(
+        sharedRef,
+        async (wsSnap) => {
+          if (wsSnap.exists()) {
+            const data = wsSnap.data();
+            if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+              const incomingState: PersistedState = {
+                lists: data.lists as GradeList[],
+                activeListId: String(data.activeListId || data.lists[0].id),
+                discountConfig: data.discountConfig as DiscountConfig,
+              };
+              const incomingJson = JSON.stringify(incomingState);
+              if (
+                !wsSnap.metadata.hasPendingWrites &&
+                !pendingLocalSyncRef.current &&
+                incomingJson !== lastSyncedWorkspaceJsonRef.current
+              ) {
+                lastSyncedWorkspaceJsonRef.current = incomingJson;
+                setState(incomingState);
+              }
             }
+            workspaceLoadedRef.current = true;
+            return;
           }
-          workspaceLoadedRef.current = true;
-          return;
-        }
 
-        // If shared admin workspace does not exist yet, seed once from personal workspace if present
-        if (isSharedAdminWorkspace) {
+          // If shared admin workspace does not exist yet, seed once from personal workspace if present
           try {
             const personalSnap = await getDoc(doc(db, 'workspaces', firebaseUser.uid));
             if (personalSnap.exists()) {
@@ -414,7 +496,7 @@ export default function App() {
                 };
                 lastSyncedWorkspaceJsonRef.current = JSON.stringify(seededState);
                 setState(seededState);
-                await setDoc(wsRef, {
+                await setDoc(sharedRef, {
                   id: 'coletiva',
                   updatedBy: firebaseUser.uid,
                   ...seededState,
@@ -425,18 +507,166 @@ export default function App() {
           } catch {
             // Non-blocking seed fallback
           }
-        }
 
-        workspaceLoadedRef.current = true;
+          workspaceLoadedRef.current = true;
+        },
+        (err) => {
+          workspaceLoadedRef.current = true;
+          console.error('Erro ao sincronizar workspace:', err);
+          handleFirestoreError(err, OperationType.GET, wsPath);
+        }
+      );
+
+      const refreshSharedFromServer = () => {
+        if (document.visibilityState === 'hidden' || pendingLocalSyncRef.current) return;
+        getDocFromServer(sharedRef)
+          .then((wsSnap) => {
+            if (!wsSnap.exists() || pendingLocalSyncRef.current) return;
+            const data = wsSnap.data();
+            if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+              const incomingState: PersistedState = {
+                lists: data.lists as GradeList[],
+                activeListId: String(data.activeListId || data.lists[0].id),
+                discountConfig: data.discountConfig as DiscountConfig,
+              };
+              const incomingJson = JSON.stringify(incomingState);
+              if (incomingJson !== lastSyncedWorkspaceJsonRef.current) {
+                lastSyncedWorkspaceJsonRef.current = incomingJson;
+                setState(incomingState);
+              }
+            }
+          })
+          .catch(() => {
+            // Non-blocking background refresh
+          });
+      };
+
+      window.addEventListener('online', refreshSharedFromServer);
+      document.addEventListener('visibilitychange', refreshSharedFromServer);
+
+      return () => {
+        unsub();
+        window.removeEventListener('online', refreshSharedFromServer);
+        document.removeEventListener('visibilitychange', refreshSharedFromServer);
+      };
+    }
+
+    // Regular user: subscribe read-only to shared_workspaces/coletiva (admin-defined classes)
+    // AND to personal workspaces/{uid} (their own item quantities & peopleCount per admin class).
+    let adminLoaded = false;
+    let userWsLoaded = false;
+    workspaceLoadedRef.current = false;
+    adminTemplateRef.current = null;
+    userWorkspaceRef.current = null;
+
+    const applyMergedState = () => {
+      if (!adminLoaded || !userWsLoaded) return;
+
+      const baseAdmin = adminTemplateRef.current ?? getDefaultState();
+      const overlayUser = pendingLocalSyncRef.current
+        ? stateRef.current
+        : userWorkspaceRef.current;
+      const merged = mergeAdminTemplateWithUserWorkspace(baseAdmin, overlayUser);
+      const mergedJson = JSON.stringify(merged);
+
+      if (mergedJson !== lastSyncedWorkspaceJsonRef.current) {
+        if (!pendingLocalSyncRef.current) {
+          lastSyncedWorkspaceJsonRef.current = mergedJson;
+        }
+        setState(merged);
+      }
+      workspaceLoadedRef.current = true;
+    };
+
+    const unsubShared = onSnapshot(
+      sharedRef,
+      (sharedSnap) => {
+        if (sharedSnap.exists()) {
+          const data = sharedSnap.data();
+          if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+            adminTemplateRef.current = {
+              lists: data.lists as GradeList[],
+              activeListId: String(data.activeListId || data.lists[0].id),
+              discountConfig: data.discountConfig as DiscountConfig,
+            };
+          } else {
+            adminTemplateRef.current = null;
+          }
+        } else {
+          adminTemplateRef.current = null;
+        }
+        adminLoaded = true;
+        applyMergedState();
       },
       (err) => {
-        workspaceLoadedRef.current = true;
-        console.error('Erro ao sincronizar workspace:', err);
-        handleFirestoreError(err, OperationType.GET, wsPath);
+        console.error('Erro ao carregar níveis definidos pelo administrador:', err);
+        setAppSyncError(formatFirestoreActionError(err));
+        adminLoaded = true;
+        applyMergedState();
       }
     );
 
-    return () => unsub();
+    const personalPath = `workspaces/${firebaseUser.uid}`;
+    const personalRef = doc(db, 'workspaces', firebaseUser.uid);
+    const unsubPersonal = onSnapshot(
+      personalRef,
+      (wsSnap) => {
+        if (!wsSnap.metadata.hasPendingWrites && !pendingLocalSyncRef.current) {
+          if (wsSnap.exists()) {
+            const data = wsSnap.data();
+            if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+              userWorkspaceRef.current = {
+                lists: data.lists as GradeList[],
+                activeListId: String(data.activeListId || data.lists[0].id),
+                discountConfig: data.discountConfig as DiscountConfig,
+              };
+            } else {
+              userWorkspaceRef.current = null;
+            }
+          } else {
+            userWorkspaceRef.current = null;
+          }
+        }
+        userWsLoaded = true;
+        applyMergedState();
+      },
+      (err) => {
+        userWsLoaded = true;
+        console.error('Erro ao sincronizar workspace pessoal:', err);
+        handleFirestoreError(err, OperationType.GET, personalPath);
+      }
+    );
+
+    const refreshAdminTemplateFromServer = () => {
+      if (document.visibilityState === 'hidden') return;
+      getDocFromServer(sharedRef)
+        .then((sharedSnap) => {
+          if (sharedSnap.exists()) {
+            const data = sharedSnap.data();
+            if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+              adminTemplateRef.current = {
+                lists: data.lists as GradeList[],
+                activeListId: String(data.activeListId || data.lists[0].id),
+                discountConfig: data.discountConfig as DiscountConfig,
+              };
+              applyMergedState();
+            }
+          }
+        })
+        .catch(() => {
+          // Non-blocking background refresh
+        });
+    };
+
+    window.addEventListener('online', refreshAdminTemplateFromServer);
+    document.addEventListener('visibilitychange', refreshAdminTemplateFromServer);
+
+    return () => {
+      unsubShared();
+      unsubPersonal();
+      window.removeEventListener('online', refreshAdminTemplateFromServer);
+      document.removeEventListener('visibilitychange', refreshAdminTemplateFromServer);
+    };
   }, [firebaseUser, userAccount, isSharedAdminWorkspace]);
 
   // Persist state locally + immediate real-time sync to Firestore workspace
@@ -541,6 +771,7 @@ export default function App() {
   };
 
   const handleAddList = (levelKey: GradeLevelKey) => {
+    if (!isSharedAdminWorkspace) return;
     const newList = createInitialList(levelKey, 5);
     setState((prev) => ({
       ...prev,
@@ -550,6 +781,7 @@ export default function App() {
   };
 
   const handleRemoveList = (listId: string) => {
+    if (!isSharedAdminWorkspace) return;
     setState((prev) => {
       if (prev.lists.length <= 1) return prev;
       const nextLists = prev.lists.filter((l) => l.id !== listId);
@@ -567,6 +799,7 @@ export default function App() {
     listId: string,
     levelKey: GradeLevelKey
   ) => {
+    if (!isSharedAdminWorkspace) return;
     setState((prev) => ({
       ...prev,
       lists: prev.lists.map((list) => {
@@ -582,6 +815,7 @@ export default function App() {
   };
 
   const handleChangeLevelLabel = (listId: string, label: string) => {
+    if (!isSharedAdminWorkspace) return;
     setState((prev) => ({
       ...prev,
       lists: prev.lists.map((l) =>
@@ -685,6 +919,7 @@ export default function App() {
   };
 
   const handleResetAllApp = () => {
+    if (!isSharedAdminWorkspace) return;
     const fresh = getDefaultState();
     setState(fresh);
     setActiveTab('lists');
@@ -730,13 +965,26 @@ export default function App() {
     firebaseUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
     !firebaseUser.emailVerified;
 
+  const isAdminUser =
+    effectiveAccount.active &&
+    (effectiveAccount.role === 'admin_pleno' ||
+      effectiveAccount.role === 'admin_secundario');
+
+  const resolvedTab: ActiveTab =
+    !isAdminUser &&
+    activeTab !== 'lists' &&
+    activeTab !== 'database'
+      ? 'lists'
+      : activeTab;
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <Header
-        activeTab={activeTab}
+        activeTab={resolvedTab}
         onTabChange={setActiveTab}
         onCopySummary={handleCopySummary}
         copied={copied}
+        isAdmin={isAdminUser}
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8 space-y-6">
@@ -763,21 +1011,58 @@ export default function App() {
                 setSyncingNow(true);
                 setSyncDone(false);
                 try {
-                  const wsRef = isSharedAdminWorkspace
-                    ? doc(db, 'shared_workspaces', 'coletiva')
-                    : doc(db, 'workspaces', firebaseUser.uid);
-                  const wsSnap = await getDocFromServer(wsRef);
-                  if (wsSnap.exists()) {
-                    const data = wsSnap.data();
-                    if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
-                      const incomingState: PersistedState = {
-                        lists: data.lists as GradeList[],
-                        activeListId: String(data.activeListId || data.lists[0].id),
-                        discountConfig: data.discountConfig as DiscountConfig,
-                      };
-                      lastSyncedWorkspaceJsonRef.current = JSON.stringify(incomingState);
-                      setState(incomingState);
+                  if (isSharedAdminWorkspace) {
+                    const wsSnap = await getDocFromServer(doc(db, 'shared_workspaces', 'coletiva'));
+                    if (wsSnap.exists()) {
+                      const data = wsSnap.data();
+                      if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+                        const incomingState: PersistedState = {
+                          lists: data.lists as GradeList[],
+                          activeListId: String(data.activeListId || data.lists[0].id),
+                          discountConfig: data.discountConfig as DiscountConfig,
+                        };
+                        lastSyncedWorkspaceJsonRef.current = JSON.stringify(incomingState);
+                        setState(incomingState);
+                      }
                     }
+                  } else {
+                    const [sharedSnap, personalSnap] = await Promise.all([
+                      getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
+                      getDocFromServer(doc(db, 'workspaces', firebaseUser.uid)),
+                    ]);
+
+                    let adminTemplate: PersistedState | null = null;
+                    if (sharedSnap.exists()) {
+                      const sData = sharedSnap.data();
+                      if (Array.isArray(sData.lists) && sData.lists.length > 0 && sData.discountConfig) {
+                        adminTemplate = {
+                          lists: sData.lists as GradeList[],
+                          activeListId: String(sData.activeListId || sData.lists[0].id),
+                          discountConfig: sData.discountConfig as DiscountConfig,
+                        };
+                      }
+                    }
+
+                    let personalWs: PersistedState | null = null;
+                    if (personalSnap.exists()) {
+                      const pData = personalSnap.data();
+                      if (Array.isArray(pData.lists) && pData.lists.length > 0 && pData.discountConfig) {
+                        personalWs = {
+                          lists: pData.lists as GradeList[],
+                          activeListId: String(pData.activeListId || pData.lists[0].id),
+                          discountConfig: pData.discountConfig as DiscountConfig,
+                        };
+                      }
+                    }
+
+                    adminTemplateRef.current = adminTemplate;
+                    userWorkspaceRef.current = personalWs;
+                    const merged = mergeAdminTemplateWithUserWorkspace(
+                      adminTemplate ?? getDefaultState(),
+                      personalWs
+                    );
+                    lastSyncedWorkspaceJsonRef.current = JSON.stringify(merged);
+                    setState(merged);
                   }
 
                   const isAdmin =
@@ -910,14 +1195,16 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'lists' && (
+        {resolvedTab === 'lists' && (
           <>
             <div className="max-w-3xl">
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 text-balance">
                 Organizador de Compras Coletivas Escolares
               </h1>
               <p className="mt-1.5 text-sm sm:text-base text-slate-600 dark:text-slate-400">
-                Defina o nível escolar da criança, edite quantidades, marcas e preços unitários, e agrupe famílias para calcular o desconto em volume.
+                {isAdminUser
+                  ? 'Defina o nível escolar da criança, edite quantidades, marcas e preços unitários, e agrupe famílias para calcular o desconto em volume.'
+                  : 'Selecione uma das turmas definidas pelo administrador, preencha os itens da sua lista e envie seu pedido para a planilha.'}
               </p>
             </div>
 
@@ -926,6 +1213,7 @@ export default function App() {
               activeListId={activeList.id}
               discountPercent={discountPercent}
               discountConfig={state.discountConfig}
+              isAdmin={isAdminUser}
               onSelectList={(id) =>
                 setState((prev) => ({ ...prev, activeListId: id }))
               }
@@ -934,7 +1222,7 @@ export default function App() {
               onChangeLevelKey={handleChangeLevelKey}
               onChangeLevelLabel={handleChangeLevelLabel}
               onChangePeopleCount={handleChangePeopleCount}
-              onOpenDiscounts={() => setActiveTab('discounts')}
+              onOpenDiscounts={isAdminUser ? () => setActiveTab('discounts') : undefined}
             />
 
             <StationeryTable
@@ -958,9 +1246,10 @@ export default function App() {
           </>
         )}
 
-        {activeTab === 'consolidated' && (
+        {resolvedTab === 'consolidated' && isAdminUser && (
           <ConsolidatedOrderView
             lists={state.lists}
+            orders={orders}
             discountPercent={discountPercent}
             onCopySummary={handleCopySummary}
             copied={copied}
@@ -968,14 +1257,15 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'report' && (
+        {resolvedTab === 'report' && isAdminUser && (
           <ReportView
             lists={state.lists}
+            orders={orders}
             discountPercent={discountPercent}
           />
         )}
 
-        {activeTab === 'quote' && (
+        {resolvedTab === 'quote' && isAdminUser && (
           <QuoteView
             orders={orders}
             lists={state.lists}
@@ -983,7 +1273,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'database' && (
+        {resolvedTab === 'database' && (
           <DatabaseSpreadsheetView
             currentUser={effectiveAccount}
             orders={orders}
@@ -994,7 +1284,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'discounts' && (
+        {resolvedTab === 'discounts' && isAdminUser && (
           <DiscountRulesView
             discountConfig={state.discountConfig}
             totalPeople={totalPeople}
@@ -1017,15 +1307,17 @@ export default function App() {
               onClick={() => setActiveTab('database')}
               className="font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100"
             >
-              Abrir planilha do banco de dados
+              {isAdminUser ? 'Abrir planilha do banco de dados' : 'Abrir meus pedidos'}
             </button>
-            <button
-              type="button"
-              onClick={handleResetAllApp}
-              className="font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-            >
-              Reiniciar listas padrão
-            </button>
+            {isAdminUser && (
+              <button
+                type="button"
+                onClick={handleResetAllApp}
+                className="font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+              >
+                Reiniciar listas padrão
+              </button>
+            )}
           </div>
         </div>
       </footer>
