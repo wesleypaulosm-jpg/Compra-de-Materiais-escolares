@@ -1,0 +1,622 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Minus,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  CATEGORY_LABELS,
+  CATEGORY_ORDER,
+  MASTER_CATALOG,
+  SUGGESTED_BRANDS,
+} from '../data/catalog';
+import { CategoryId, GradeList, StationeryItem } from '../types/stationery';
+import { formatBRL, formatNumber } from '../utils/calculations';
+
+interface PriceInputProps {
+  value: number;
+  onChange: (val: number) => void;
+  ariaLabel: string;
+}
+
+function PriceInput({ value, onChange, ariaLabel }: PriceInputProps) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => value.toFixed(2).replace('.', ','));
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(value.toFixed(2).replace('.', ','));
+    }
+  }, [value, focused]);
+
+  const handleChange = (raw: string) => {
+    const cleaned = raw.replace(/[^0-9.,]/g, '');
+    setDraft(cleaned);
+    const normalized = cleaned.replace(',', '.');
+    const parsed = parseFloat(normalized);
+    if (!Number.isNaN(parsed) && parsed >= 0) {
+      onChange(parsed);
+    } else if (cleaned === '') {
+      onChange(0);
+    }
+  };
+
+  const handleBlur = () => {
+    setFocused(false);
+    const normalized = draft.replace(',', '.');
+    const parsed = parseFloat(normalized);
+    const safe = Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
+    onChange(safe);
+    setDraft(safe.toFixed(2).replace('.', ','));
+  };
+
+  return (
+    <div className="relative flex items-center">
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute left-2.5 font-mono text-xs text-slate-400 dark:text-slate-500"
+      >
+        R$
+      </span>
+      <input
+        type="text"
+        inputMode="decimal"
+        aria-label={ariaLabel}
+        value={draft}
+        onFocus={(e) => {
+          setFocused(true);
+          e.target.select();
+        }}
+        onBlur={handleBlur}
+        onChange={(e) => handleChange(e.target.value)}
+        className="w-28 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 py-1.5 pl-8 pr-2.5 text-right font-mono text-sm tabular-nums text-slate-900 dark:text-slate-100 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+      />
+    </div>
+  );
+}
+
+interface StationeryTableProps {
+  list: GradeList;
+  discountPercent: number;
+  onUpdateItem: (
+    listId: string,
+    itemId: string,
+    patch: Partial<StationeryItem>
+  ) => void;
+  onAddCustomItem: (
+    listId: string,
+    item: Omit<StationeryItem, 'id' | 'custom'>
+  ) => void;
+  onDeleteItem: (listId: string, itemId: string) => void;
+  onLoadLevelSuggestions: (listId: string) => void;
+  onClearList: (listId: string) => void;
+}
+
+export function StationeryTable({
+  list,
+  discountPercent,
+  onUpdateItem,
+  onAddCustomItem,
+  onDeleteItem,
+  onLoadLevelSuggestions,
+  onClearList,
+}: StationeryTableProps) {
+  const [search, setSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
+
+  const [newName, setNewName] = useState('');
+  const [newCategory, setNewCategory] = useState<CategoryId>('cadernos');
+  const [newUnit, setNewUnit] = useState('un');
+  const [newBrand, setNewBrand] = useState('');
+  const [newQty, setNewQty] = useState(1);
+  const [newPrice, setNewPrice] = useState('');
+
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleNameChange = (val: string) => {
+    setNewName(val);
+    const match = MASTER_CATALOG.find(
+      (c) => c.name.toLowerCase() === val.trim().toLowerCase()
+    );
+    if (match) {
+      setNewCategory(match.category);
+      setNewUnit(match.unitLabel);
+      if (!newBrand.trim()) {
+        setNewBrand(match.defaultBrand);
+      }
+      if (!newPrice.trim()) {
+        setNewPrice(match.defaultPrice.toFixed(2).replace('.', ','));
+      }
+    }
+  };
+
+  const handleAddItemSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const parsedPrice = parseFloat(newPrice.replace(',', '.'));
+    onAddCustomItem(list.id, {
+      name: trimmed,
+      category: newCategory,
+      unitLabel: newUnit.trim() || 'un',
+      brand: newBrand.trim(),
+      quantityPerChild: Math.max(1, newQty),
+      unitPrice: Number.isNaN(parsedPrice) || parsedPrice < 0 ? 0 : parsedPrice,
+    });
+    setNewName('');
+    setNewBrand('');
+    setNewQty(1);
+    setNewPrice('');
+    nameInputRef.current?.focus();
+  };
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return list.items
+      .filter((item) => {
+        if (selectedCategory !== 'all' && item.category !== selectedCategory) {
+          return false;
+        }
+        if (q) {
+          const matchName = item.name.toLowerCase().includes(q);
+          const matchBrand = item.brand.toLowerCase().includes(q);
+          if (!matchName && !matchBrand) return false;
+        }
+        return true;
+      })
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base', numeric: true })
+      );
+  }, [list.items, selectedCategory, search]);
+
+  const discountMultiplier = 1 - discountPercent / 100;
+
+  return (
+    <section aria-label="Adicionar e editar materiais da lista" className="space-y-4">
+      <datalist id="item-suggestions">
+        {MASTER_CATALOG.map((item) => (
+          <option key={item.id} value={item.name} />
+        ))}
+      </datalist>
+
+      <datalist id="brand-suggestions">
+        {SUGGESTED_BRANDS.map((brand) => (
+          <option key={brand} value={brand} />
+        ))}
+      </datalist>
+
+      {/* Always-visible Add Item Bar */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Acrescentar item na lista ({list.levelLabel})
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Digite o nome do material, informe a marca, quantidade por criança e preço unitário para adicionar à lista abaixo.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onLoadLevelSuggestions(list.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+              <span>Sugestões do nível</span>
+            </button>
+            {list.items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onClearList(list.id)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors hover:border-red-200 dark:hover:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap"
+              >
+                Limpar lista
+              </button>
+            )}
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleAddItemSubmit}
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end"
+        >
+          <div className="lg:col-span-4">
+            <label
+              htmlFor="add-item-name"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+            >
+              Item de papelaria
+            </label>
+            <input
+              ref={nameInputRef}
+              id="add-item-name"
+              type="text"
+              required
+              list="item-suggestions"
+              value={newName}
+              onChange={(e) => handleNameChange(e.target.value)}
+              placeholder="Ex: Caderno 10 Matérias, Lápis Preto..."
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+          </div>
+
+          <div className="lg:col-span-2">
+            <label
+              htmlFor="add-item-brand"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+            >
+              Marca do produto
+            </label>
+            <input
+              id="add-item-brand"
+              type="text"
+              list="brand-suggestions"
+              value={newBrand}
+              onChange={(e) => setNewBrand(e.target.value)}
+              placeholder="Ex: Faber-Castell"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+          </div>
+
+          <div className="lg:col-span-2">
+            <label
+              htmlFor="add-item-category"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+            >
+              Categoria
+            </label>
+            <select
+              id="add-item-category"
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value as CategoryId)}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            >
+              {CATEGORY_ORDER.map((cat) => (
+                <option key={cat} value={cat}>
+                  {CATEGORY_LABELS[cat]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="lg:col-span-2">
+            <label
+              htmlFor="add-item-qty"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+            >
+              Qtd. por criança
+            </label>
+            <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-0.5">
+              <button
+                type="button"
+                onClick={() => setNewQty((q) => Math.max(1, q - 1))}
+                aria-label="Diminuir quantidade do novo item"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs hover:bg-slate-100 dark:hover:bg-slate-700"
+              >
+                <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <input
+                id="add-item-qty"
+                type="number"
+                min={1}
+                max={999}
+                value={newQty}
+                onChange={(e) =>
+                  setNewQty(Math.max(1, parseInt(e.target.value, 10) || 1))
+                }
+                className="w-full bg-transparent text-center font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setNewQty((q) => Math.min(999, q + 1))}
+                aria-label="Aumentar quantidade do novo item"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs hover:bg-slate-100 dark:hover:bg-slate-700"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className="lg:col-span-2 flex items-end gap-2">
+            <div className="flex-1">
+              <label
+                htmlFor="add-item-price"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Preço unit. (R$)
+              </label>
+              <input
+                id="add-item-price"
+                type="text"
+                inputMode="decimal"
+                value={newPrice}
+                onChange={(e) => setNewPrice(e.target.value.replace(/[^0-9.,]/g, ''))}
+                placeholder="0,00"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2.5 text-right font-mono text-sm tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="inline-flex h-[42px] items-center gap-1.5 rounded-lg bg-blue-700 px-4 text-xs font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Acrescentar</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* Added Items Table (only shown when items exist, or clean empty prompt) */}
+      {list.items.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-6 py-12 text-center">
+          <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+            Nenhum item adicionado ainda na lista {list.levelLabel}.
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            Digite o nome do material no campo acima e clique em <strong>Acrescentar</strong> para montar a lista sob medida, ou carregue sugestões prontas para o nível.
+          </p>
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+          {/* Search & Filter inside added list */}
+          <div className="flex flex-col gap-3 border-b border-slate-200 dark:border-slate-800 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="relative flex-1 max-w-sm">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filtrar itens adicionados..."
+                aria-label="Filtrar itens adicionados"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 py-1.5 pl-9 pr-8 text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setSelectedCategory('all')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  selectedCategory === 'all'
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                }`}
+              >
+                Todos ({list.items.length})
+              </button>
+              {CATEGORY_ORDER.map((catId) => {
+                const count = list.items.filter((i) => i.category === catId).length;
+                if (count === 0) return null;
+                const isSelected = selectedCategory === catId;
+                return (
+                  <button
+                    key={catId}
+                    type="button"
+                    onClick={() => setSelectedCategory(catId)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {CATEGORY_LABELS[catId]} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {filteredItems.length === 0 ? (
+            <div className="px-6 py-10 text-center">
+              <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                Nenhum item adicionado corresponde ao filtro atual.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setSelectedCategory('all');
+                }}
+                className="mt-3 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Limpar filtros
+              </button>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[940px] border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    <th className="py-3 pl-5 pr-3">Item Adicionado</th>
+                    <th className="py-3 px-3 w-44">Marca do Produto</th>
+                    <th className="py-3 px-3 text-center w-40">Qtd. por Criança</th>
+                    <th className="py-3 px-3 text-right w-28">Qtd. Grupo</th>
+                    <th className="py-3 px-3 text-right w-36">Preço Unitário</th>
+                    <th className="py-3 px-3 text-right w-32">Unit. c/ Desc.</th>
+                    <th className="py-3 px-3 text-right w-36">Subtotal Final</th>
+                    <th className="py-3 pl-2 pr-4 text-center w-12"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                  {filteredItems.map((item) => {
+                    const isActive = item.quantityPerChild > 0;
+                    const totalQty = item.quantityPerChild * list.peopleCount;
+                    const discountedUnitPrice = item.unitPrice * discountMultiplier;
+                    const subtotalPerChild = item.quantityPerChild * discountedUnitPrice;
+                    const subtotalGroup = totalQty * discountedUnitPrice;
+
+                    return (
+                      <tr
+                        key={item.id}
+                        className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/50 ${
+                          !isActive ? 'opacity-60 hover:opacity-100' : ''
+                        }`}
+                      >
+                        <td className="py-3 pl-5 pr-3 align-middle">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                            {item.name}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                            <span>{CATEGORY_LABELS[item.category]}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Unidade: {item.unitLabel}</span>
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-3 align-middle">
+                          <input
+                            type="text"
+                            list="brand-suggestions"
+                            value={item.brand}
+                            onChange={(e) =>
+                              onUpdateItem(list.id, item.id, { brand: e.target.value })
+                            }
+                            placeholder="Digitar marca..."
+                            aria-label={`Marca para ${item.name}`}
+                            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                          />
+                        </td>
+
+                        <td className="py-3 px-3 align-middle">
+                          <div className="mx-auto flex w-fit items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateItem(list.id, item.id, {
+                                  quantityPerChild: Math.max(0, item.quantityPerChild - 1),
+                                })
+                              }
+                              aria-label={`Diminuir quantidade de ${item.name}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                            >
+                              <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              max={999}
+                              value={item.quantityPerChild}
+                              onChange={(e) => {
+                                const parsed = parseInt(e.target.value, 10);
+                                onUpdateItem(list.id, item.id, {
+                                  quantityPerChild: Number.isNaN(parsed)
+                                    ? 0
+                                    : Math.max(0, Math.min(999, parsed)),
+                                });
+                              }}
+                              aria-label={`Quantidade por criança de ${item.name}`}
+                              className="w-11 bg-transparent text-center font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateItem(list.id, item.id, {
+                                  quantityPerChild: Math.min(999, item.quantityPerChild + 1),
+                                })
+                              }
+                              aria-label={`Aumentar quantidade de ${item.name}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                            >
+                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-3 text-right align-middle">
+                          <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                            {formatNumber(totalQty)} {item.unitLabel}
+                          </div>
+                          {isActive && (
+                            <div className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                              {item.quantityPerChild} × {list.peopleCount}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-3 align-middle">
+                          <div className="flex justify-end">
+                            <PriceInput
+                              value={item.unitPrice}
+                              onChange={(val) =>
+                                onUpdateItem(list.id, item.id, { unitPrice: val })
+                              }
+                              ariaLabel={`Preço unitário de ${item.name}`}
+                            />
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-3 text-right align-middle">
+                          <div
+                            className={`font-mono text-sm font-medium tabular-nums ${
+                              discountPercent > 0 && isActive
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {formatBRL(discountedUnitPrice)}
+                          </div>
+                          {discountPercent > 0 && item.unitPrice > 0 && (
+                            <div className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                              -{discountPercent}%
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-3 text-right align-middle">
+                          <div
+                            className={`font-mono text-sm font-semibold tabular-nums ${
+                              isActive
+                                ? 'text-slate-900 dark:text-slate-100'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            {formatBRL(subtotalGroup)}
+                          </div>
+                          {isActive && (
+                            <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                              {formatBRL(subtotalPerChild)} / criança
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 pl-2 pr-4 text-center align-middle">
+                          <button
+                            type="button"
+                            onClick={() => onDeleteItem(list.id, item.id)}
+                            title="Remover item da lista"
+                            aria-label={`Remover ${item.name}`}
+                            className="rounded p-1.5 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

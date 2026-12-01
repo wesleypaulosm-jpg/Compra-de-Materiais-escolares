@@ -1,0 +1,258 @@
+import { Check, Copy, Download, Printer } from 'lucide-react';
+import { GradeList } from '../types/stationery';
+import {
+  buildConsolidatedItems,
+  buildCSVExport,
+  calculateListSummary,
+  formatBRL,
+  formatNumber,
+} from '../utils/calculations';
+
+interface ConsolidatedOrderViewProps {
+  lists: GradeList[];
+  discountPercent: number;
+  onCopySummary: () => void;
+  copied: boolean;
+  onBackToLists: () => void;
+}
+
+export function ConsolidatedOrderView({
+  lists,
+  discountPercent,
+  onCopySummary,
+  copied,
+  onBackToLists,
+}: ConsolidatedOrderViewProps) {
+  const summaries = lists.map((l) => calculateListSummary(l, discountPercent));
+  const consolidatedRows = buildConsolidatedItems(lists, discountPercent);
+
+  const totalPeople = summaries.reduce((acc, s) => acc + s.peopleCount, 0);
+  const totalUnits = summaries.reduce((acc, s) => acc + s.totalPhysicalUnits, 0);
+  const totalBase = summaries.reduce((acc, s) => acc + s.groupBaseTotal, 0);
+  const totalFinal = summaries.reduce((acc, s) => acc + s.groupFinalTotal, 0);
+  const totalSavings = totalBase - totalFinal;
+
+  const handleDownloadCSV = () => {
+    const csv = buildCSVExport(lists, discountPercent);
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'pedido-coletivo-papelaria.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+            Pedido Consolidado do Grupo
+          </h2>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            Agrupamento automático de {totalPeople}{' '}
+            {totalPeople === 1 ? 'pessoa' : 'pessoas'} em {lists.length}{' '}
+            {lists.length === 1 ? 'nível escolar' : 'níveis escolares'} com{' '}
+            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+              {discountPercent}% de desconto
+            </span>
+            .
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 no-print">
+          <button
+            type="button"
+            onClick={onCopySummary}
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap shrink-0"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Texto Copiado</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Copiar para WhatsApp</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadCSV}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Baixar CSV</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+          >
+            <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Imprimir</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Breakdown by Grade Level */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+        <div className="border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+          <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+            Valores por Nível Escolar
+          </h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[680px] border-collapse text-left">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <th className="py-3 pl-5 pr-3">Nível / Turma</th>
+                <th className="py-3 px-3 text-right">Pessoas</th>
+                <th className="py-3 px-3 text-right">Itens / Criança</th>
+                <th className="py-3 px-3 text-right">Total Unidades</th>
+                <th className="py-3 px-3 text-right">Valor Unit. da Lista</th>
+                <th className="py-3 pl-3 pr-5 text-right">Valor Final do Nível</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+              {summaries.map((s) => (
+                <tr key={s.listId} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                  <td className="py-3.5 pl-5 pr-3 font-medium text-slate-900 dark:text-slate-100">
+                    {s.levelLabel}
+                  </td>
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                    {s.peopleCount}
+                  </td>
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                    {s.unitsPerChild} un ({s.activeItemsCount} tipos)
+                  </td>
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {formatNumber(s.totalPhysicalUnits)}
+                  </td>
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    <div>{formatBRL(s.perChildFinalTotal)}</div>
+                    {discountPercent > 0 && (
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 line-through">
+                        {formatBRL(s.perChildBaseTotal)}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-3.5 pl-3 pr-5 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                    {formatBRL(s.groupFinalTotal)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/80 text-sm font-semibold">
+                <td className="py-3.5 pl-5 pr-3 text-slate-900 dark:text-slate-100">
+                  Total Geral Agrupado
+                </td>
+                <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {totalPeople}
+                </td>
+                <td className="py-3.5 px-3 text-right text-slate-500 dark:text-slate-400 font-normal">
+                  —
+                </td>
+                <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {formatNumber(totalUnits)}
+                </td>
+                <td className="py-3.5 px-3 text-right font-mono text-xs tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {totalSavings > 0 ? `Economia: ${formatBRL(totalSavings)}` : 'Sem desconto'}
+                </td>
+                <td className="py-3.5 pl-3 pr-5 text-right font-mono text-base font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                  {formatBRL(totalFinal)}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      {/* Consolidated Wholesale Shopping List */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+          <div>
+            <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Lista Unificada de Compra para Fornecedor
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Itens iguais de mesma marca e preço somados automaticamente entre todos os níveis.
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {consolidatedRows.length} linhas
+          </span>
+        </div>
+
+        {consolidatedRows.length === 0 ? (
+          <div className="px-6 py-12 text-center">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              Nenhum item com quantidade maior que zero nas listas atuais.
+            </p>
+            <button
+              type="button"
+              onClick={onBackToLists}
+              className="mt-4 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800"
+            >
+              Voltar e selecionar quantidades
+            </button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[780px] border-collapse text-left">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <th className="py-3 pl-5 pr-3">Produto & Níveis</th>
+                  <th className="py-3 px-3">Marca</th>
+                  <th className="py-3 px-3 text-right">Qtd. Total</th>
+                  <th className="py-3 px-3 text-right">Unit. Base</th>
+                  <th className="py-3 px-3 text-right">Unit. c/ Desc.</th>
+                  <th className="py-3 pl-3 pr-5 text-right">Total Final</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {consolidatedRows.map((row) => (
+                  <tr key={row.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                    <td className="py-3 pl-5 pr-3">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">
+                        {row.name}
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        {row.levels
+                          .map((lvl) => `${lvl.levelLabel}: ${lvl.subtotalQty} ${row.unitLabel}`)
+                          .join(' · ')}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {row.brand}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(row.totalQuantity)} {row.unitLabel}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {formatBRL(row.unitPriceBase)}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {formatBRL(row.unitPriceFinal)}
+                    </td>
+                    <td className="py-3 pl-3 pr-5 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatBRL(row.totalFinalPrice)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

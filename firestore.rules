@@ -1,0 +1,277 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 150 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function emailSafeId(email) {
+      return email.lower().replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'wesleypaulosm@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdminPleno() {
+      return isBootstrappedSuperAdmin() || (
+        isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin_pleno'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isAnyAdmin() {
+      return isBootstrappedSuperAdmin() || (
+        isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin_pleno', 'admin_secundario']
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.role in ['admin_pleno', 'admin_secundario', 'usuario']
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserInvite(data) {
+      return data.keys().hasAll(['id', 'email', 'displayName', 'role', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['id', 'email', 'displayName', 'role', 'createdBy', 'createdAt'])
+        && isValidId(data.id)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['admin_secundario', 'usuario']
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'ownerName', 'ownerEmail', 'levelKey', 'levelLabel',
+          'peopleCount', 'itemsCount', 'unitsCount', 'unitListPrice',
+          'discountPercent', 'finalTotalPrice', 'status', 'notes', 'itemsSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'ownerName', 'ownerEmail', 'levelKey', 'levelLabel',
+          'peopleCount', 'itemsCount', 'unitsCount', 'unitListPrice',
+          'discountPercent', 'finalTotalPrice', 'status', 'notes', 'itemsSummary',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 150
+        && data.levelKey in ['infantil', 'fund1', 'fund2', 'medio', 'personalizado']
+        && data.levelLabel is string && data.levelLabel.size() >= 1 && data.levelLabel.size() <= 120
+        && data.peopleCount is number && data.peopleCount >= 1 && data.peopleCount <= 999
+        && data.itemsCount is number && data.itemsCount >= 0 && data.itemsCount <= 500
+        && data.unitsCount is number && data.unitsCount >= 0 && data.unitsCount <= 100000
+        && data.unitListPrice is number && data.unitListPrice >= 0 && data.unitListPrice <= 1000000
+        && data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 90
+        && data.finalTotalPrice is number && data.finalTotalPrice >= 0 && data.finalTotalPrice <= 100000000
+        && data.status in ['pendente', 'confirmado', 'pago', 'entregue']
+        && data.notes is string && data.notes.size() <= 500
+        && data.itemsSummary is string && data.itemsSummary.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['ownerId', 'activeListId', 'lists', 'discountConfig', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'activeListId', 'lists', 'discountConfig', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.activeListId is string && data.activeListId.size() >= 1 && data.activeListId.size() <= 128
+        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 12
+        && data.lists[0] is map
+        && data.discountConfig is map
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId || isAnyAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid || isAnyAdmin()
+      );
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().active == true
+        && (
+          isAdminPleno() ||
+          (
+            userId == request.auth.uid && (
+              (isBootstrappedSuperAdmin() && incoming().role == 'admin_pleno') ||
+              (
+                request.auth.token.email is string
+                && request.auth.token.email_verified == true
+                && exists(/databases/$(database)/documents/invites/$(emailSafeId(request.auth.token.email)))
+                && incoming().role == get(/databases/$(database)/documents/invites/$(emailSafeId(request.auth.token.email))).data.role
+              ) ||
+              incoming().role == 'usuario'
+            )
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdminPleno()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'active', 'updatedAt'])
+            && !(userId == request.auth.uid && incoming().role != 'admin_pleno')
+          ) || (
+            isBootstrappedSuperAdmin()
+            && request.auth.uid == userId
+            && incoming().role == 'admin_pleno'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'updatedAt'])
+          ) || (
+            request.auth.uid == userId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdminPleno() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    match /invites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId) && (
+        isAnyAdmin() ||
+        (request.auth.token.email is string && inviteId == emailSafeId(request.auth.token.email))
+      );
+
+      allow list: if isSignedIn() && isAnyAdmin();
+
+      allow create: if isAdminPleno()
+        && isValidId(inviteId)
+        && isValidUserInvite(incoming())
+        && incoming().id == inviteId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isAdminPleno()
+        && isValidId(inviteId)
+        && isValidUserInvite(incoming())
+        && incoming().id == existing().id
+        && incoming().email == existing().email
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role']);
+
+      allow delete: if isSignedIn() && isValidId(inviteId) && (
+        isAdminPleno() ||
+        (request.auth.token.email is string && inviteId == emailSafeId(request.auth.token.email))
+      );
+    }
+
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        existing().ownerId == request.auth.uid || isAnyAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid || isAnyAdmin()
+      );
+
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().id == orderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAnyAdmin() ||
+          (incoming().ownerId == request.auth.uid && incoming().status == 'pendente')
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdminPleno()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'ownerEmail', 'levelKey', 'levelLabel', 'peopleCount',
+              'itemsCount', 'unitsCount', 'unitListPrice', 'discountPercent',
+              'finalTotalPrice', 'status', 'notes', 'itemsSummary', 'updatedAt'
+            ])
+          ) || (
+            isAnyAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'levelKey', 'levelLabel', 'peopleCount', 'itemsCount', 'unitsCount',
+              'unitListPrice', 'discountPercent', 'finalTotalPrice', 'status',
+              'notes', 'itemsSummary', 'updatedAt'
+            ])
+          ) || (
+            existing().ownerId == request.auth.uid
+            && existing().status == 'pendente'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'levelKey', 'levelLabel', 'peopleCount', 'itemsCount', 'unitsCount',
+              'unitListPrice', 'discountPercent', 'finalTotalPrice', 'notes',
+              'itemsSummary', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(orderId) && (
+        isAdminPleno() ||
+        (existing().ownerId == request.auth.uid && existing().status == 'pendente')
+      );
+    }
+
+    match /workspaces/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create, update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+  }
+}

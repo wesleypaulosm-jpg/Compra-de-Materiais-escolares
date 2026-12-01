@@ -1,0 +1,6 @@
+{
+  "name": "Lista Coletiva — Compras Escolares em Grupo",
+  "description": "Organize listas de materiais escolares por nível de ensino, agrupe famílias e calcule descontos por volume em tempo real.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
