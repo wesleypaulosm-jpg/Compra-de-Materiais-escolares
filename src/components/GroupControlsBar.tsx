@@ -56,7 +56,7 @@ export function GroupControlsBar({
     <section aria-label="Configuração do grupo e cálculo de valores" className="space-y-6">
       {/* Multi-level selector strip */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/90 p-1.5">
           {lists.map((list) => {
             const isSelected = list.id === activeList.id;
             return (
@@ -64,17 +64,24 @@ export function GroupControlsBar({
                 key={list.id}
                 type="button"
                 onClick={() => onSelectList(list.id)}
-                className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
                   isSelected
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'bg-emerald-400 text-slate-950 border border-emerald-600 dark:border-emerald-200 font-bold shadow-xs ring-2 ring-emerald-500/40'
+                    : 'bg-emerald-700 dark:bg-emerald-800/95 text-emerald-50 border border-emerald-600 dark:border-emerald-600/80 font-medium hover:bg-emerald-600 dark:hover:bg-emerald-700'
                 }`}
               >
                 <span className="max-w-[180px] truncate">{list.levelLabel}</span>
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                <span
+                  aria-hidden="true"
+                  className={isSelected ? 'text-emerald-950/70' : 'text-emerald-200/80'}
+                >
                   ·
                 </span>
-                <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                <span
+                  className={`font-mono tabular-nums ${
+                    isSelected ? 'text-slate-950' : 'text-emerald-100'
+                  }`}
+                >
                   {list.peopleCount} {list.peopleCount === 1 ? 'pessoa' : 'pessoas'}
                 </span>
               </button>
