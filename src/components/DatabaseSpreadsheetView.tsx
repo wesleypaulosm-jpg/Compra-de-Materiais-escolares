@@ -1,6 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  collection,
   deleteDoc,
   doc,
   serverTimestamp,
@@ -68,6 +67,69 @@ const STATUS_TEXT_CLASS: Record<OrderStatus, string> = {
   pago: 'text-emerald-700 dark:text-emerald-400',
   entregue: 'text-slate-700 dark:text-slate-300',
 };
+
+interface SpreadsheetCellInputProps {
+  value: string | number;
+  type?: 'text' | 'number';
+  step?: string;
+  min?: number;
+  max?: number;
+  placeholder?: string;
+  ariaLabel: string;
+  className: string;
+  onCommit: (rawValue: string) => void;
+}
+
+function SpreadsheetCellInput({
+  value,
+  type = 'text',
+  step,
+  min,
+  max,
+  placeholder,
+  ariaLabel,
+  className,
+  onCommit,
+}: SpreadsheetCellInputProps) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => String(value));
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  const commitIfChanged = () => {
+    if (draft !== String(value)) {
+      onCommit(draft);
+    }
+  };
+
+  return (
+    <input
+      type={type}
+      step={step}
+      min={min}
+      max={max}
+      value={draft}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        commitIfChanged();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+}
 
 export function DatabaseSpreadsheetView({
   currentUser,
@@ -665,17 +727,14 @@ export function DatabaseSpreadsheetView({
                           {/* Responsável */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
                             {isPleno ? (
-                              <input
-                                type="text"
-                                defaultValue={order.ownerName}
-                                onBlur={(e) => {
-                                  if (e.target.value !== order.ownerName) {
-                                    handleUpdateOrderCell(order, {
-                                      ownerName: e.target.value,
-                                    });
-                                  }
-                                }}
-                                aria-label={`Responsável linha ${idx + 1}`}
+                              <SpreadsheetCellInput
+                                value={order.ownerName}
+                                onCommit={(val) =>
+                                  handleUpdateOrderCell(order, {
+                                    ownerName: val,
+                                  })
+                                }
+                                ariaLabel={`Responsável linha ${idx + 1}`}
                                 className="w-full rounded px-1.5 py-1 bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
@@ -722,17 +781,14 @@ export function DatabaseSpreadsheetView({
                           {/* Turma / Lista */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
                             {canEditRow ? (
-                              <input
-                                type="text"
-                                defaultValue={order.levelLabel}
-                                onBlur={(e) => {
-                                  if (e.target.value !== order.levelLabel) {
-                                    handleUpdateOrderCell(order, {
-                                      levelLabel: e.target.value,
-                                    });
-                                  }
-                                }}
-                                aria-label={`Turma linha ${idx + 1}`}
+                              <SpreadsheetCellInput
+                                value={order.levelLabel}
+                                onCommit={(val) =>
+                                  handleUpdateOrderCell(order, {
+                                    levelLabel: val,
+                                  })
+                                }
+                                ariaLabel={`Turma linha ${idx + 1}`}
                                 className="w-full rounded bg-transparent px-1.5 py-1 text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
@@ -745,18 +801,18 @@ export function DatabaseSpreadsheetView({
                           {/* Pessoas */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5 text-right font-mono tabular-nums">
                             {canEditRow ? (
-                              <input
+                              <SpreadsheetCellInput
                                 type="number"
                                 min={1}
                                 max={999}
-                                defaultValue={order.peopleCount}
-                                onBlur={(e) => {
-                                  const v = parseInt(e.target.value, 10);
-                                  if (!Number.isNaN(v) && v !== order.peopleCount) {
+                                value={order.peopleCount}
+                                onCommit={(val) => {
+                                  const v = parseInt(val, 10);
+                                  if (!Number.isNaN(v)) {
                                     handleUpdateOrderCell(order, { peopleCount: v });
                                   }
                                 }}
-                                aria-label={`Pessoas linha ${idx + 1}`}
+                                ariaLabel={`Pessoas linha ${idx + 1}`}
                                 className="w-16 rounded bg-transparent px-1.5 py-1 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
@@ -774,20 +830,20 @@ export function DatabaseSpreadsheetView({
                           {/* Unit. Lista */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5 text-right font-mono tabular-nums">
                             {isAnyAdmin ? (
-                              <input
+                              <SpreadsheetCellInput
                                 type="number"
                                 step="0.01"
                                 min={0}
-                                defaultValue={order.unitListPrice}
-                                onBlur={(e) => {
-                                  const v = parseFloat(e.target.value);
-                                  if (!Number.isNaN(v) && v !== order.unitListPrice) {
+                                value={order.unitListPrice}
+                                onCommit={(val) => {
+                                  const v = parseFloat(val);
+                                  if (!Number.isNaN(v)) {
                                     handleUpdateOrderCell(order, {
                                       unitListPrice: v,
                                     });
                                   }
                                 }}
-                                aria-label={`Preço unitário lista linha ${idx + 1}`}
+                                ariaLabel={`Preço unitário lista linha ${idx + 1}`}
                                 className="w-24 rounded bg-transparent px-1.5 py-1 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
@@ -844,18 +900,15 @@ export function DatabaseSpreadsheetView({
                           {/* Observações */}
                           <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
                             {canEditRow ? (
-                              <input
-                                type="text"
-                                defaultValue={order.notes}
-                                onBlur={(e) => {
-                                  if (e.target.value !== order.notes) {
-                                    handleUpdateOrderCell(order, {
-                                      notes: e.target.value,
-                                    });
-                                  }
-                                }}
+                              <SpreadsheetCellInput
+                                value={order.notes}
+                                onCommit={(val) =>
+                                  handleUpdateOrderCell(order, {
+                                    notes: val,
+                                  })
+                                }
                                 placeholder="Anotação..."
-                                aria-label={`Observações linha ${idx + 1}`}
+                                ariaLabel={`Observações linha ${idx + 1}`}
                                 className="w-full rounded bg-transparent px-1.5 py-1 text-slate-700 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (

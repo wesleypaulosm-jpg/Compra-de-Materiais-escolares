@@ -129,6 +129,7 @@ export default function App() {
   const [verificationSent, setVerificationSent] = useState(false);
 
   const workspaceLoadedRef = useRef(false);
+  const lastSyncedWorkspaceJsonRef = useRef<string>('');
   const syncTimerRef = useRef<number | null>(null);
 
   // Apply Light / Dark theme class on <html>
@@ -160,7 +161,9 @@ export default function App() {
         setAllUsers([]);
         setInvites([]);
         setActiveTab('lists');
+        setState(getDefaultState());
         workspaceLoadedRef.current = false;
+        lastSyncedWorkspaceJsonRef.current = '';
         if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
           window.history.replaceState(null, '', '/');
         }
@@ -229,26 +232,6 @@ export default function App() {
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
-      }
-
-      // Load saved workspace from Firestore if present
-      try {
-        const wsRef = doc(db, 'workspaces', user.uid);
-        const wsSnap = await getDoc(wsRef);
-        if (wsSnap.exists()) {
-          const data = wsSnap.data();
-          if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
-            setState({
-              lists: data.lists as GradeList[],
-              activeListId: String(data.activeListId || data.lists[0].id),
-              discountConfig: data.discountConfig as DiscountConfig,
-            });
-          }
-        }
-      } catch {
-        // Non-blocking fallback to local state
-      } finally {
-        workspaceLoadedRef.current = true;
       }
 
       setAuthReady(true);
@@ -357,7 +340,45 @@ export default function App() {
     };
   }, [firebaseUser, userAccount]);
 
-  // Persist state locally + debounced sync to Firestore workspace
+  // Real-time listener for current user's workspace (syncs immediately across Netlify/devices)
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const wsPath = `workspaces/${firebaseUser.uid}`;
+    const wsRef = doc(db, 'workspaces', firebaseUser.uid);
+
+    const unsub = onSnapshot(
+      wsRef,
+      (wsSnap) => {
+        if (wsSnap.exists()) {
+          const data = wsSnap.data();
+          if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
+            const incomingState: PersistedState = {
+              lists: data.lists as GradeList[],
+              activeListId: String(data.activeListId || data.lists[0].id),
+              discountConfig: data.discountConfig as DiscountConfig,
+            };
+            const incomingJson = JSON.stringify(incomingState);
+            if (
+              !wsSnap.metadata.hasPendingWrites &&
+              incomingJson !== lastSyncedWorkspaceJsonRef.current
+            ) {
+              lastSyncedWorkspaceJsonRef.current = incomingJson;
+              setState(incomingState);
+            }
+          }
+        }
+        workspaceLoadedRef.current = true;
+      },
+      (err) => {
+        workspaceLoadedRef.current = true;
+        handleFirestoreError(err, OperationType.GET, wsPath);
+      }
+    );
+
+    return () => unsub();
+  }, [firebaseUser]);
+
+  // Persist state locally + immediate real-time sync to Firestore workspace
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -367,28 +388,38 @@ export default function App() {
 
     if (!firebaseUser || !workspaceLoadedRef.current) return;
 
+    const boundedLists = state.lists.slice(0, 12).map((l) => ({
+      ...l,
+      levelLabel: l.levelLabel.slice(0, 120),
+      items: l.items.slice(0, 100),
+    }));
+
+    const payloadState: PersistedState = {
+      activeListId: state.activeListId,
+      lists: boundedLists,
+      discountConfig: state.discountConfig,
+    };
+    const payloadJson = JSON.stringify(payloadState);
+
+    if (payloadJson === lastSyncedWorkspaceJsonRef.current) {
+      return;
+    }
+
     if (syncTimerRef.current) {
       window.clearTimeout(syncTimerRef.current);
     }
 
     syncTimerRef.current = window.setTimeout(() => {
+      lastSyncedWorkspaceJsonRef.current = payloadJson;
       const wsRef = doc(db, 'workspaces', firebaseUser.uid);
-      const boundedLists = state.lists.slice(0, 12).map((l) => ({
-        ...l,
-        levelLabel: l.levelLabel.slice(0, 120),
-        items: l.items.slice(0, 100),
-      }));
-
       setDoc(wsRef, {
         ownerId: firebaseUser.uid,
-        activeListId: state.activeListId,
-        lists: boundedLists,
-        discountConfig: state.discountConfig,
+        ...payloadState,
         updatedAt: serverTimestamp(),
       }).catch((err) => {
         console.error('Erro ao sincronizar workspace:', err);
       });
-    }, 800);
+    }, 150);
 
     return () => {
       if (syncTimerRef.current) {
