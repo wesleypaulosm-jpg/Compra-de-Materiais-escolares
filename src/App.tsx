@@ -159,7 +159,11 @@ export default function App() {
         setOrders([]);
         setAllUsers([]);
         setInvites([]);
+        setActiveTab('lists');
         workspaceLoadedRef.current = false;
+        if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
+          window.history.replaceState(null, '', '/');
+        }
         setAuthReady(true);
         return;
       }

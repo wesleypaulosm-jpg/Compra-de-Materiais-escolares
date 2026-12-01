@@ -1,8 +1,11 @@
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   createUserWithEmailAndPassword,
-  getAuth,
+  inMemoryPersistence,
+  initializeAuth,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -13,7 +16,10 @@ export const SUPER_ADMIN_EMAIL = 'wesleypaulosm@gmail.com';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+export const auth = initializeAuth(app, {
+  persistence: browserSessionPersistence,
+  popupRedirectResolver: browserPopupRedirectResolver,
+});
 export const googleProvider = new GoogleAuthProvider();
 
 export function emailToSafeId(email: string): string {
@@ -29,7 +35,9 @@ export async function createSecondaryAuthUser(
     firebaseConfig,
     `secondary-reg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   );
-  const secondaryAuth = getAuth(secondaryApp);
+  const secondaryAuth = initializeAuth(secondaryApp, {
+    persistence: inMemoryPersistence,
+  });
   try {
     const cred = await createUserWithEmailAndPassword(
       secondaryAuth,

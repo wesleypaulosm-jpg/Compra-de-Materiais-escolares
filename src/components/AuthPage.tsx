@@ -26,16 +26,24 @@ function mapAuthError(code: string): string {
     case 'auth/user-not-found':
     case 'auth/wrong-password':
     case 'auth/invalid-credential':
-      return 'E-mail ou senha incorretos.';
+      return 'E-mail ou senha incorretos. Se você entrou antes pelo Google, clique em "Entrar com Google" ou use "Esqueci minha senha" para criar uma senha.';
     case 'auth/too-many-requests':
       return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
     case 'auth/popup-closed-by-user':
       return 'O acesso com Google foi cancelado antes da conclusão.';
+    case 'auth/popup-blocked':
+      return 'O navegador bloqueou a janela do Google. Permita pop-ups para este site e tente novamente.';
+    case 'auth/unauthorized-domain':
+      return `Este domínio (${typeof window !== 'undefined' ? window.location.hostname : 'Netlify'}) ainda não está autorizado no Firebase Console (Authentication → Settings → Domínios autorizados).`;
+    case 'auth/account-exists-with-different-credential':
+      return 'Este e-mail já está vinculado a outro método de login (Google ou senha). Entre pelo método usado originalmente.';
     case 'auth/operation-not-allowed':
     case 'auth/admin-restricted-operation':
       return 'O cadastro por E-mail/Senha ainda não foi ativado no Firebase Console (Authentication → Sign-in method → E-mail/senha). Enquanto isso, qualquer usuário pode criar sua conta clicando em "Entrar com Google" abaixo.';
     default:
-      return 'Não foi possível concluir a autenticação. Verifique os dados e tente novamente.';
+      return code
+        ? `Não foi possível concluir a autenticação (${code}). Verifique os dados e tente novamente.`
+        : 'Não foi possível concluir a autenticação. Verifique os dados e tente novamente.';
   }
 }
 
