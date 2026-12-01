@@ -661,47 +661,47 @@ export function DatabaseSpreadsheetView({
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[1100px] border-collapse text-left text-xs">
+              <div className="spreadsheet-scroll overflow-x-auto overflow-y-auto max-h-[70vh]">
+                <table className="w-full min-w-[1780px] border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-800/80 font-semibold text-slate-600 dark:text-slate-300">
-                      <th className="w-10 border-r border-slate-200 dark:border-slate-700 py-2.5 text-center font-mono">
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-100/95 dark:bg-slate-800/95 font-semibold text-slate-600 dark:text-slate-300">
+                      <th className="w-12 min-w-[48px] border-r border-slate-200 dark:border-slate-700 py-3 text-center font-mono">
                         #
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5">
+                      <th className="min-w-[210px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Responsável
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5">
+                      <th className="min-w-[250px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         E-mail
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 w-36">
+                      <th className="min-w-[180px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Nível
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 w-40">
+                      <th className="min-w-[175px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Turma / Lista
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right w-24">
+                      <th className="min-w-[100px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Pessoas
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right w-24">
+                      <th className="min-w-[105px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Unidades
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right w-28">
+                      <th className="min-w-[125px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Unit. Lista
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right w-20">
+                      <th className="min-w-[85px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Desc.
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right w-32">
+                      <th className="min-w-[130px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Valor Final
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 w-32">
+                      <th className="min-w-[155px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Status
                       </th>
-                      <th className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 min-w-[180px]">
+                      <th className="min-w-[260px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Observações
                       </th>
-                      <th className="px-2 py-2.5 text-center w-12">Ação</th>
+                      <th className="w-16 min-w-[64px] px-2 py-3 text-center">Ação</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -720,12 +720,12 @@ export function DatabaseSpreadsheetView({
                           key={order.id}
                           className="hover:bg-blue-50/30 dark:hover:bg-slate-800/50"
                         >
-                          <td className="border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 py-2 text-center font-mono tabular-nums text-slate-400">
+                          <td className="border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 py-2.5 text-center font-mono tabular-nums text-slate-400">
                             {idx + 1}
                           </td>
 
                           {/* Responsável */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
                             {isPleno ? (
                               <SpreadsheetCellInput
                                 value={order.ownerName}
@@ -735,22 +735,22 @@ export function DatabaseSpreadsheetView({
                                   })
                                 }
                                 ariaLabel={`Responsável linha ${idx + 1}`}
-                                className="w-full rounded px-1.5 py-1 bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                className="w-full rounded px-2 py-1.5 bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
-                              <span className="px-1.5 font-medium text-slate-900 dark:text-slate-100">
+                              <span className="px-2 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                                 {order.ownerName}
                               </span>
                             )}
                           </td>
 
                           {/* E-mail */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3 py-1.5 text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                             {order.ownerEmail}
                           </td>
 
                           {/* Nível */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
                             {canEditRow ? (
                               <select
                                 value={order.levelKey}
@@ -760,18 +760,18 @@ export function DatabaseSpreadsheetView({
                                   })
                                 }
                                 aria-label={`Nível escolar linha ${idx + 1}`}
-                                className="w-full rounded bg-transparent px-1 py-1 text-slate-800 dark:text-slate-200 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                className="w-full rounded bg-transparent px-2 py-1.5 text-slate-800 dark:text-slate-200 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               >
                                 {(Object.keys(GRADE_LEVEL_META) as GradeLevelKey[]).map(
                                   (k) => (
-                                    <option key={k} value={k}>
+                                    <option key={k} value={k} className="bg-white dark:bg-slate-900">
                                       {GRADE_LEVEL_META[k].shortName}
                                     </option>
                                   )
                                 )}
                               </select>
                             ) : (
-                              <span className="px-1 text-slate-700 dark:text-slate-300">
+                              <span className="px-2 text-slate-700 dark:text-slate-300 whitespace-nowrap">
                                 {GRADE_LEVEL_META[order.levelKey]?.shortName ||
                                   order.levelKey}
                               </span>
@@ -779,7 +779,7 @@ export function DatabaseSpreadsheetView({
                           </td>
 
                           {/* Turma / Lista */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
                             {canEditRow ? (
                               <SpreadsheetCellInput
                                 value={order.levelLabel}
@@ -789,17 +789,17 @@ export function DatabaseSpreadsheetView({
                                   })
                                 }
                                 ariaLabel={`Turma linha ${idx + 1}`}
-                                className="w-full rounded bg-transparent px-1.5 py-1 text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                className="w-full rounded bg-transparent px-2 py-1.5 text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
-                              <span className="px-1.5 text-slate-800 dark:text-slate-200">
+                              <span className="px-2 text-slate-800 dark:text-slate-200 whitespace-nowrap">
                                 {order.levelLabel}
                               </span>
                             )}
                           </td>
 
                           {/* Pessoas */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5 text-right font-mono tabular-nums">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums">
                             {canEditRow ? (
                               <SpreadsheetCellInput
                                 type="number"
@@ -813,7 +813,7 @@ export function DatabaseSpreadsheetView({
                                   }
                                 }}
                                 ariaLabel={`Pessoas linha ${idx + 1}`}
-                                className="w-16 rounded bg-transparent px-1.5 py-1 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                className="w-20 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
                               <span className="text-slate-900 dark:text-slate-100">
@@ -823,12 +823,12 @@ export function DatabaseSpreadsheetView({
                           </td>
 
                           {/* Unidades */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3 py-1.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                             {formatNumber(order.unitsCount)}
                           </td>
 
                           {/* Unit. Lista */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5 text-right font-mono tabular-nums">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums">
                             {isAnyAdmin ? (
                               <SpreadsheetCellInput
                                 type="number"
@@ -844,7 +844,7 @@ export function DatabaseSpreadsheetView({
                                   }
                                 }}
                                 ariaLabel={`Preço unitário lista linha ${idx + 1}`}
-                                className="w-24 rounded bg-transparent px-1.5 py-1 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                className="w-24 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
                               />
                             ) : (
                               <span className="text-slate-900 dark:text-slate-100">
@@ -854,17 +854,17 @@ export function DatabaseSpreadsheetView({
                           </td>
 
                           {/* Desconto */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3 py-1.5 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                             {order.discountPercent}%
                           </td>
 
                           {/* Valor Final */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3 py-1.5 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
                             {formatBRL(order.finalTotalPrice)}
                           </td>
 
                           {/* Status */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
+                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
                             {isAnyAdmin ? (
                               <select
                                 value={order.status}
@@ -874,13 +874,17 @@ export function DatabaseSpreadsheetView({
                                   })
                                 }
                                 aria-label={`Status linha ${idx + 1}`}
-                                className={`w-full rounded bg-transparent px-1 py-1 font-semibold focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600 ${
+                                className={`w-full rounded bg-transparent px-2 py-1.5 font-semibold focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600 ${
                                   STATUS_TEXT_CLASS[order.status]
                                 }`}
                               >
                                 {(Object.keys(STATUS_LABELS) as OrderStatus[]).map(
                                   (st) => (
-                                    <option key={st} value={st}>
+                                    <option
+                                      key={st}
+                                      value={st}
+                                      className="bg-white dark:bg-slate-900"
+                                    >
                                       {STATUS_LABELS[st]}
                                     </option>
                                   )
@@ -888,7 +892,7 @@ export function DatabaseSpreadsheetView({
                               </select>
                             ) : (
                               <span
-                                className={`px-1 font-semibold ${
+                                className={`px-2 font-semibold whitespace-nowrap ${
                                   STATUS_TEXT_CLASS[order.status]
                                 }`}
                               >
