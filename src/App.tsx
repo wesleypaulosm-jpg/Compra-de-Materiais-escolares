@@ -60,6 +60,7 @@ import {
 } from './utils/calculations';
 import {
   formatFirestoreActionError,
+  sendAllFilledListsToOrdersDatabase,
   sendListToOrdersDatabase,
   SendOrderResult,
 } from './lib/orderSync';
@@ -286,9 +287,11 @@ export default function App() {
             }
           }
 
+          const cleanName = assignedName.trim().slice(0, 100) || 'Usuário';
+
           const newAccount = {
             uid: user.uid,
-            displayName: assignedName.slice(0, 100),
+            displayName: cleanName,
             email: (user.email || 'sem-email@local.com').slice(0, 150),
             role: assignedRole,
             active: true,
@@ -296,6 +299,13 @@ export default function App() {
             updatedAt: serverTimestamp(),
           };
           await setDoc(userRef, newAccount);
+          setUserAccount({
+            uid: user.uid,
+            displayName: cleanName,
+            email: newAccount.email,
+            role: assignedRole,
+            active: true,
+          });
         } else if (isSuperAdmin && snap.data()?.role !== 'admin_pleno') {
           await updateDoc(userRef, {
             role: 'admin_pleno',
@@ -340,7 +350,7 @@ export default function App() {
       userAccount.role === 'admin_secundario';
 
     const ordersQuery = isAdmin
-      ? query(collection(db, 'orders'), orderBy('createdAt', 'desc'))
+      ? query(collection(db, 'orders'))
       : query(
           collection(db, 'orders'),
           where('ownerId', '==', firebaseUser.uid)
@@ -1069,7 +1079,7 @@ export default function App() {
                     userAccount.role === 'admin_pleno' ||
                     userAccount.role === 'admin_secundario';
                   const ordersQuery = isAdmin
-                    ? query(collection(db, 'orders'), orderBy('createdAt', 'desc'))
+                    ? query(collection(db, 'orders'))
                     : query(
                         collection(db, 'orders'),
                         where('ownerId', '==', firebaseUser.uid)
@@ -1227,6 +1237,8 @@ export default function App() {
 
             <StationeryTable
               list={activeList}
+              allLists={state.lists}
+              orders={orders}
               discountPercent={discountPercent}
               onUpdateItem={handleUpdateItem}
               onAddCustomItem={handleAddCustomItem}
@@ -1237,6 +1249,14 @@ export default function App() {
                 sendListToOrdersDatabase({
                   currentUser: effectiveAccount,
                   activeList,
+                  discountPercent,
+                  orders,
+                })
+              }
+              onSendAllOrdersToSpreadsheet={(): Promise<SendOrderResult> =>
+                sendAllFilledListsToOrdersDatabase({
+                  currentUser: effectiveAccount,
+                  lists: state.lists,
                   discountPercent,
                   orders,
                 })
@@ -1280,7 +1300,16 @@ export default function App() {
             users={allUsers}
             invites={invites}
             activeList={activeList}
+            allLists={state.lists}
             discountPercent={discountPercent}
+            onSendAllOrdersToSpreadsheet={(): Promise<SendOrderResult> =>
+              sendAllFilledListsToOrdersDatabase({
+                currentUser: effectiveAccount,
+                lists: state.lists,
+                discountPercent,
+                orders,
+              })
+            }
           />
         )}
 

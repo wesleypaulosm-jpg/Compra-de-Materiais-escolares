@@ -1,8 +1,12 @@
 import {
+  collection,
   doc,
+  getDocs,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { GRADE_LEVEL_META } from '../data/catalog';
 import {
@@ -67,6 +71,9 @@ function clampNumber(val: number, min: number, max: number, decimals?: number): 
   return Math.round(clamped);
 }
 
+const normalizeClass = (val: string) =>
+  val.trim().toLowerCase().replace(/\s+/g, ' ');
+
 export interface SendOrderResult {
   ok: boolean;
   mode?: 'created' | 'updated';
@@ -86,7 +93,7 @@ export async function sendListToOrdersDatabase(params: {
     return {
       ok: false,
       message:
-        'Adicione pelo menos 1 item com quantidade maior que zero na lista antes de enviar para a planilha.',
+        'Adicione pelo menos 1 item com quantidade maior que zero na lista antes de enviar para o administrador.',
     };
   }
 
@@ -103,14 +110,16 @@ export async function sendListToOrdersDatabase(params: {
     levelKey,
     levelLabel: safeLevelLabel,
     peopleCount: safePeopleCount,
+    items: activeItemsList.map((i) => ({
+      ...i,
+      quantityPerChild: clampNumber(i.quantityPerChild, 0, 999),
+      unitPrice: clampNumber(i.unitPrice, 0, 1000000, 2),
+    })),
   };
 
   const summary = calculateListSummary(normalizedList, safeDiscountPercent);
 
-  const normalizeClass = (val: string) =>
-    val.trim().toLowerCase().replace(/\s+/g, ' ');
-
-  const activeItemsText = activeItemsList
+  const activeItemsText = normalizedList.items
     .map(
       (i) =>
         `${Math.max(1, Math.round(i.quantityPerChild * safePeopleCount))} ${
@@ -120,7 +129,20 @@ export async function sendListToOrdersDatabase(params: {
     .join('; ')
     .slice(0, 1900);
 
-  const existingSameClass = orders.find(
+  // Check local orders first, then query server owner orders if needed to avoid duplicates
+  let ownerOrders = orders.filter((o) => o.ownerId === currentUser.uid);
+  if (ownerOrders.length === 0) {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'orders'), where('ownerId', '==', currentUser.uid))
+      );
+      ownerOrders = snap.docs.map((d) => d.data() as SpreadsheetOrder);
+    } catch {
+      // Fall back to empty list if server check fails; create path will still execute
+    }
+  }
+
+  const existingSameClass = ownerOrders.find(
     (o) =>
       o.ownerId === currentUser.uid &&
       o.status === 'pendente' &&
@@ -149,7 +171,7 @@ export async function sendListToOrdersDatabase(params: {
 
     const existingParsed = parseSummary(existingSameClass.itemsSummary || '');
     const activeNamesSet = new Set(
-      activeItemsList.map((i) => i.name.trim().toLowerCase())
+      normalizedList.items.map((i) => i.name.trim().toLowerCase())
     );
     const hasOverlapWithExisting = existingParsed.some((ep) =>
       activeNamesSet.has(ep.name.trim().toLowerCase())
@@ -176,7 +198,7 @@ export async function sendListToOrdersDatabase(params: {
           merged.set(k, { ...ep });
         }
       }
-      for (const item of activeItemsList) {
+      for (const item of normalizedList.items) {
         const k = `${item.name.trim().toLowerCase()}__${(item.brand || '')
           .trim()
           .toLowerCase()}__${(item.unitLabel || 'un').trim().toLowerCase()}`;
@@ -249,7 +271,7 @@ export async function sendListToOrdersDatabase(params: {
       return {
         ok: true,
         mode: 'updated',
-        message: `Pedido somado e atualizado na compra existente da classe "${safeLevelLabel}".`,
+        message: `Pedido da turma "${safeLevelLabel}" atualizado e enviado ao administrador.`,
       };
     } catch (err) {
       console.error('Erro ao atualizar pedido na planilha:', err);
@@ -292,7 +314,7 @@ export async function sendListToOrdersDatabase(params: {
     return {
       ok: true,
       mode: 'created',
-      message: `Pedido da classe "${safeLevelLabel}" enviado para a planilha com sucesso.`,
+      message: `Pedido da turma "${safeLevelLabel}" enviado para o administrador com sucesso.`,
     };
   } catch (err) {
     console.error('Erro ao criar pedido na planilha:', err);
@@ -301,6 +323,73 @@ export async function sendListToOrdersDatabase(params: {
       message: formatFirestoreActionError(err),
     };
   }
+}
+
+export async function sendAllFilledListsToOrdersDatabase(params: {
+  currentUser: UserAccount;
+  lists: GradeList[];
+  discountPercent: number;
+  orders: SpreadsheetOrder[];
+}): Promise<SendOrderResult> {
+  const { currentUser, lists, discountPercent, orders } = params;
+  const filledLists = lists.filter((l) =>
+    l.items.some((item) => item.quantityPerChild > 0)
+  );
+
+  if (filledLists.length === 0) {
+    return {
+      ok: false,
+      message:
+        'Adicione pelo menos 1 item em alguma turma antes de enviar seus pedidos para o administrador.',
+    };
+  }
+
+  let ownerOrders = orders.filter((o) => o.ownerId === currentUser.uid);
+  if (ownerOrders.length === 0) {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'orders'), where('ownerId', '==', currentUser.uid))
+      );
+      ownerOrders = snap.docs.map((d) => d.data() as SpreadsheetOrder);
+    } catch {
+      // Non-blocking fallback
+    }
+  }
+
+  let sentCount = 0;
+  let createdCount = 0;
+  let updatedCount = 0;
+  const sentNames: string[] = [];
+
+  for (const list of filledLists) {
+    const res = await sendListToOrdersDatabase({
+      currentUser,
+      activeList: list,
+      discountPercent,
+      orders: ownerOrders,
+    });
+    if (!res.ok) {
+      return res;
+    }
+    sentCount += 1;
+    if (res.mode === 'created') createdCount += 1;
+    if (res.mode === 'updated') updatedCount += 1;
+    sentNames.push(list.levelLabel);
+  }
+
+  if (sentCount === 1) {
+    return {
+      ok: true,
+      mode: createdCount > 0 ? 'created' : 'updated',
+      message: `Sua lista de "${sentNames[0]}" foi enviada para o administrador com sucesso.`,
+    };
+  }
+
+  return {
+    ok: true,
+    mode: createdCount > 0 ? 'created' : 'updated',
+    message: `${sentCount} listas enviadas para o administrador (${sentNames.join(', ')}).`,
+  };
 }
 
 export async function createManualOrderRow(params: {

@@ -148,7 +148,7 @@ export function ConsolidatedOrderView({
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                   {aggregatedOrdersByLevel.map((lvl) => (
-                    <tr key={lvl.levelKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                    <tr key={lvl.groupKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
                       <td className="py-3.5 pl-5 pr-3 font-semibold text-slate-900 dark:text-slate-100">
                         {lvl.levelName}
                       </td>

@@ -654,7 +654,7 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {aggregatedOrdersByLevel.map((lvl) => (
-                    <tr key={lvl.levelKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                    <tr key={lvl.groupKey} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
                       <td className="py-3 pl-4 pr-3 font-semibold text-slate-900 dark:text-slate-100">
                         {lvl.levelName}
                       </td>

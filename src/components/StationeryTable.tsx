@@ -15,7 +15,12 @@ import {
   SUGGESTED_BRANDS,
 } from '../data/catalog';
 import { SendOrderResult } from '../lib/orderSync';
-import { CategoryId, GradeList, StationeryItem } from '../types/stationery';
+import {
+  CategoryId,
+  GradeList,
+  SpreadsheetOrder,
+  StationeryItem,
+} from '../types/stationery';
 import { formatBRL, formatNumber } from '../utils/calculations';
 
 interface PriceInputProps {
@@ -82,6 +87,8 @@ function PriceInput({ value, onChange, ariaLabel }: PriceInputProps) {
 
 interface StationeryTableProps {
   list: GradeList;
+  allLists?: GradeList[];
+  orders?: SpreadsheetOrder[];
   discountPercent: number;
   onUpdateItem: (
     listId: string,
@@ -96,11 +103,14 @@ interface StationeryTableProps {
   onLoadLevelSuggestions: (listId: string) => void;
   onClearList: (listId: string) => void;
   onSendOrderToSpreadsheet?: () => Promise<SendOrderResult>;
+  onSendAllOrdersToSpreadsheet?: () => Promise<SendOrderResult>;
   onOpenSpreadsheet?: () => void;
 }
 
 export function StationeryTable({
   list,
+  allLists,
+  orders = [],
   discountPercent,
   onUpdateItem,
   onAddCustomItem,
@@ -108,6 +118,7 @@ export function StationeryTable({
   onLoadLevelSuggestions,
   onClearList,
   onSendOrderToSpreadsheet,
+  onSendAllOrdersToSpreadsheet,
   onOpenSpreadsheet,
 }: StationeryTableProps) {
   const [search, setSearch] = useState('');
@@ -189,6 +200,38 @@ export function StationeryTable({
     }
   };
 
+  const handleSendAllOrdersClick = async () => {
+    if (!onSendAllOrdersToSpreadsheet) return;
+    setSendingOrder(true);
+    try {
+      const result = await onSendAllOrdersToSpreadsheet();
+      showActionStatus(result.ok, result.message, result.ok);
+    } finally {
+      setSendingOrder(false);
+    }
+  };
+
+  const filledLists = useMemo(
+    () =>
+      (allLists ?? [list]).filter((l) =>
+        l.items.some((item) => item.quantityPerChild > 0)
+      ),
+    [allLists, list]
+  );
+
+  const isCurrentListSent = useMemo(
+    () =>
+      orders.some(
+        (o) =>
+          o.levelKey === list.levelKey &&
+          o.levelLabel.trim().toLowerCase() ===
+            list.levelLabel.trim().toLowerCase()
+      ),
+    [orders, list.levelKey, list.levelLabel]
+  );
+
+  const currentListHasItems = list.items.some((i) => i.quantityPerChild > 0);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return list.items
@@ -228,9 +271,22 @@ export function StationeryTable({
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Acrescentar item na lista ({list.levelLabel})
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Acrescentar item na lista ({list.levelLabel})
+              </h2>
+              {currentListHasItems && (
+                <span
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                    isCurrentListSent
+                      ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  {isCurrentListSent ? 'Enviada ao administrador' : 'Ainda não enviada'}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Digite o nome do material, informe a marca, quantidade por criança e preço unitário para adicionar à lista abaixo.
             </p>
@@ -244,7 +300,22 @@ export function StationeryTable({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{sendingOrder ? 'Enviando...' : 'Enviar Pedido para Planilha'}</span>
+                <span>{sendingOrder ? 'Enviando...' : 'Enviar Lista Atual'}</span>
+              </button>
+            )}
+            {onSendAllOrdersToSpreadsheet && filledLists.length > 1 && (
+              <button
+                type="button"
+                disabled={sendingOrder}
+                onClick={handleSendAllOrdersClick}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {sendingOrder
+                    ? 'Enviando...'
+                    : `Enviar Todas (${filledLists.length} níveis)`}
+                </span>
               </button>
             )}
             <button
@@ -695,6 +766,57 @@ export function StationeryTable({
           )}
         </div>
       )}
+
+      {/* Bottom Order Submission Bar */}
+      {(onSendOrderToSpreadsheet || onSendAllOrdersToSpreadsheet) &&
+        filledLists.length > 0 && (
+          <div className="flex flex-col gap-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-0.5">
+              <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Pronto para enviar ao administrador?
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                {filledLists.length === 1
+                  ? `1 turma preenchida (${filledLists[0].levelLabel}). Clique ao lado para enviar seu pedido.`
+                  : `${filledLists.length} turmas preenchidas (${filledLists
+                      .map((l) => l.levelLabel)
+                      .join(', ')}). Você pode enviar apenas a turma atual ou todas juntas.`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onSendOrderToSpreadsheet && currentListHasItems && (
+                <button
+                  type="button"
+                  disabled={sendingOrder}
+                  onClick={handleSendOrderClick}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {sendingOrder
+                      ? 'Enviando...'
+                      : `Enviar ${list.levelLabel}`}
+                  </span>
+                </button>
+              )}
+              {onSendAllOrdersToSpreadsheet && filledLists.length > 1 && (
+                <button
+                  type="button"
+                  disabled={sendingOrder}
+                  onClick={handleSendAllOrdersClick}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {sendingOrder
+                      ? 'Enviando...'
+                      : `Enviar Todas (${filledLists.length} níveis)`}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
     </section>
   );
 }

@@ -7,14 +7,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  ChevronDown,
+  ChevronRight,
   Download,
+  Layers,
   Plus,
   Search,
   Send,
   ShieldCheck,
   Trash2,
+  User,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { GRADE_LEVEL_META } from '../data/catalog';
 import {
@@ -28,6 +33,7 @@ import {
   createManualOrderRow,
   formatFirestoreActionError,
   sendListToOrdersDatabase,
+  SendOrderResult,
 } from '../lib/orderSync';
 import {
   GradeLevelKey,
@@ -42,7 +48,11 @@ import {
   formatBRL,
   formatNumber,
 } from '../utils/calculations';
-import { aggregateOrdersByGradeLevel } from '../utils/orderAggregation';
+import {
+  aggregateOrdersByGradeLevel,
+  aggregateOrdersByUser,
+  parseOrderItemsSummary,
+} from '../utils/orderAggregation';
 
 interface DatabaseSpreadsheetViewProps {
   currentUser: UserAccount;
@@ -50,7 +60,9 @@ interface DatabaseSpreadsheetViewProps {
   users: UserAccount[];
   invites: UserInvite[];
   activeList: GradeList;
+  allLists?: GradeList[];
   discountPercent: number;
+  onSendAllOrdersToSpreadsheet?: () => Promise<SendOrderResult>;
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -168,7 +180,9 @@ export function DatabaseSpreadsheetView({
   users,
   invites,
   activeList,
+  allLists,
   discountPercent,
+  onSendAllOrdersToSpreadsheet,
 }: DatabaseSpreadsheetViewProps) {
   const [subTab, setSubTab] = useState<'orders' | 'users'>('orders');
   const [search, setSearch] = useState('');
@@ -221,7 +235,30 @@ export function DatabaseSpreadsheetView({
     [isAnyAdmin, orders]
   );
 
+  const aggregatedByUser = useMemo(
+    () => (isAnyAdmin ? aggregateOrdersByUser(orders) : []),
+    [isAnyAdmin, orders]
+  );
+
+  const filledLists = useMemo(
+    () =>
+      (allLists ?? [activeList]).filter((l) =>
+        l.items.some((item) => item.quantityPerChild > 0)
+      ),
+    [allLists, activeList]
+  );
+
   const [expandedLevelKey, setExpandedLevelKey] = useState<string | null>(null);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [expandedUserOrderId, setExpandedUserOrderId] = useState<string | null>(null);
+
+  const selectedUserSummary = useMemo(
+    () =>
+      selectedUserId
+        ? aggregatedByUser.find((u) => u.ownerId === selectedUserId) ?? null
+        : null,
+    [aggregatedByUser, selectedUserId]
+  );
 
   const showTempFeedback = (msg: string) => {
     setErrorMsg('');
@@ -244,6 +281,22 @@ export function DatabaseSpreadsheetView({
         discountPercent,
         orders,
       });
+      if (result.ok) {
+        showTempFeedback(result.message);
+      } else {
+        showTempError(result.message);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSendAllListsToDatabase = async () => {
+    if (!onSendAllOrdersToSpreadsheet) return;
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const result = await onSendAllOrdersToSpreadsheet();
       if (result.ok) {
         showTempFeedback(result.message);
       } else {
@@ -569,11 +622,23 @@ export function DatabaseSpreadsheetView({
             type="button"
             disabled={submitting}
             onClick={handleSendCurrentListToDatabase}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Enviar Lista Atual para Planilha</span>
+            <span>Enviar Lista Atual ({activeList.levelLabel})</span>
           </button>
+
+          {onSendAllOrdersToSpreadsheet && filledLists.length > 1 && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleSendAllListsToDatabase}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Enviar Todas Preenchidas ({filledLists.length})</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -643,6 +708,373 @@ export function DatabaseSpreadsheetView({
       {/* TAB 1: ORDERS SPREADSHEET */}
       {subTab === 'orders' && (
         <div className="space-y-4">
+          {/* Admin-only Clickable Orders by User -> Separated by Grade Levels */}
+          {isAnyAdmin && (
+            <section
+              aria-label="Pedidos recebidos por usuário separados por níveis"
+              className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-slate-900 overflow-hidden"
+            >
+              <div className="flex flex-col gap-1 border-b border-blue-100 dark:border-blue-900/50 bg-blue-50/70 dark:bg-blue-950/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2.5">
+                  <User
+                    className="mt-0.5 h-4 w-4 text-blue-700 dark:text-blue-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Pedidos por Usuário (clique no usuário para ver separado por níveis)
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      Clique em qualquer participante abaixo para abrir todos os pedidos enviados por ele separados por nível escolar.
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono text-xs font-semibold tabular-nums text-blue-700 dark:text-blue-400 shrink-0">
+                  {aggregatedByUser.length}{' '}
+                  {aggregatedByUser.length === 1 ? 'participante' : 'participantes'}
+                </span>
+              </div>
+
+              {aggregatedByUser.length === 0 ? (
+                <p className="px-4 py-5 text-xs text-slate-500 dark:text-slate-400">
+                  Nenhum usuário enviou pedido ainda. Assim que um usuário enviar a lista dele, aparecerá aqui automaticamente.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {aggregatedByUser.map((u) => {
+                      const isSelected = selectedUserId === u.ownerId;
+                      return (
+                        <button
+                          key={u.ownerId}
+                          type="button"
+                          onClick={() =>
+                            setSelectedUserId(isSelected ? null : u.ownerId)
+                          }
+                          className={`text-left rounded-lg border p-3.5 transition-all space-y-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                            isSelected
+                              ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/40 ring-1 ring-blue-600/30'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-blue-300 dark:hover:border-blue-800 hover:bg-blue-50/30 dark:hover:bg-slate-800/50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                                {u.ownerName}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {u.ownerEmail}
+                              </div>
+                            </div>
+                            <span className="inline-flex items-center gap-1 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                              {isSelected ? (
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              <span>
+                                {u.levelsCount}{' '}
+                                {u.levelsCount === 1 ? 'nível' : 'níveis'}
+                              </span>
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {u.levelGroups.map((lg) => (
+                              <span
+                                key={lg.groupKey}
+                                className="rounded bg-emerald-100/90 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/70 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300"
+                              >
+                                {lg.levelLabel}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-800 pt-2 text-xs">
+                            <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                              {formatNumber(u.totalPeople)}{' '}
+                              {u.totalPeople === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                              {formatNumber(u.totalUnits)} un
+                            </span>
+                            <span className="font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                              {formatBRL(u.totalFinalPrice)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Selected User Detailed Orders Separated by Grade Level */}
+                  {selectedUserSummary && (
+                    <div className="bg-slate-50/80 dark:bg-slate-950/60 p-4 sm:p-5 space-y-4">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Layers
+                              className="h-4 w-4 text-blue-700 dark:text-blue-400"
+                              aria-hidden="true"
+                            />
+                            <h4 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                              Pedidos de {selectedUserSummary.ownerName} separados por níveis
+                            </h4>
+                          </div>
+                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            {selectedUserSummary.ownerEmail} ·{' '}
+                            {selectedUserSummary.levelsCount}{' '}
+                            {selectedUserSummary.levelsCount === 1 ? 'nível' : 'níveis'} ·{' '}
+                            {formatNumber(selectedUserSummary.totalUnits)} unidades · Total:{' '}
+                            <strong className="text-blue-700 dark:text-blue-400">
+                              {formatBRL(selectedUserSummary.totalFinalPrice)}
+                            </strong>
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedUserId(null)}
+                          className="inline-flex items-center gap-1 self-start sm:self-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Fechar</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                        {selectedUserSummary.levelGroups.map((lvlGroup) => (
+                          <div
+                            key={lvlGroup.groupKey}
+                            className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3">
+                              <div>
+                                <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                                  {lvlGroup.levelLabel}
+                                </div>
+                                <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                                  {lvlGroup.levelMetaName} ·{' '}
+                                  {formatNumber(lvlGroup.peopleCount)}{' '}
+                                  {lvlGroup.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                                  {formatNumber(lvlGroup.unitsCount)} unidades
+                                </div>
+                              </div>
+                              <div className="text-right">
+                                <div className="font-mono text-sm font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                                  {formatBRL(lvlGroup.totalFinalPrice)}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {lvlGroup.ordersCount}{' '}
+                                  {lvlGroup.ordersCount === 1 ? 'pedido' : 'pedidos'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {lvlGroup.orders.map((ord) => {
+                                const parsedItems = parseOrderItemsSummary(
+                                  ord.itemsSummary
+                                );
+                                return (
+                                  <div key={ord.id} className="p-4 space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                                          {ord.peopleCount}{' '}
+                                          {ord.peopleCount === 1 ? 'pessoa' : 'pessoas'}
+                                        </span>
+                                        <span aria-hidden="true" className="text-slate-300">
+                                          ·
+                                        </span>
+                                        <span className="font-mono text-slate-600 dark:text-slate-400">
+                                          Unit: {formatBRL(ord.unitListPrice)}
+                                        </span>
+                                        {ord.discountPercent > 0 && (
+                                          <>
+                                            <span aria-hidden="true" className="text-slate-300">
+                                              ·
+                                            </span>
+                                            <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                                              -{ord.discountPercent}%
+                                            </span>
+                                          </>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2">
+                                        <select
+                                          value={ord.status}
+                                          onChange={(e) =>
+                                            handleUpdateOrderCell(ord, {
+                                              status: e.target.value as OrderStatus,
+                                            })
+                                          }
+                                          aria-label={`Status do pedido de ${selectedUserSummary.ownerName} em ${lvlGroup.levelLabel}`}
+                                          className={`rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-xs font-semibold focus:border-blue-600 focus:outline-none ${
+                                            STATUS_TEXT_CLASS[ord.status]
+                                          }`}
+                                        >
+                                          {(Object.keys(STATUS_LABELS) as OrderStatus[]).map(
+                                            (st) => (
+                                              <option
+                                                key={st}
+                                                value={st}
+                                                className="bg-white dark:bg-slate-900"
+                                              >
+                                                {STATUS_LABELS[st]}
+                                              </option>
+                                            )
+                                          )}
+                                        </select>
+
+                                        {isPleno && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteOrder(ord.id)}
+                                            title="Excluir este pedido"
+                                            aria-label={`Excluir pedido de ${lvlGroup.levelLabel}`}
+                                            className="rounded p-1 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {parsedItems.length === 0 ? (
+                                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                                        Sem itens detalhados neste pedido.
+                                      </p>
+                                    ) : (
+                                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                                        <table className="w-full border-collapse text-left text-xs">
+                                          <thead>
+                                            <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                              <th className="py-1.5 pl-3 pr-2">Material</th>
+                                              <th className="py-1.5 px-2">Marca</th>
+                                              <th className="py-1.5 pl-2 pr-3 text-right">Qtd.</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                            {parsedItems.map((it, itemIdx) => (
+                                              <tr key={`${ord.id}-it-${itemIdx}`}>
+                                                <td className="py-1.5 pl-3 pr-2 font-medium text-slate-900 dark:text-slate-100">
+                                                  {it.name}
+                                                </td>
+                                                <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
+                                                  {it.brand || '—'}
+                                                </td>
+                                                <td className="py-1.5 pl-2 pr-3 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                                                  {formatNumber(it.quantity)} {it.unitLabel}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Regular User View: Own Orders Separated by Level (Clickable) */}
+          {!isAnyAdmin && orders.length > 0 && (
+            <section
+              aria-label="Meus pedidos por nível escolar"
+              className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden"
+            >
+              <div className="flex flex-col gap-1 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Resumo dos Meus Pedidos Enviados (clique para ver os itens)
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Estes pedidos já foram enviados ao administrador.
+                  </p>
+                </div>
+                <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {orders.length} {orders.length === 1 ? 'nível enviado' : 'níveis enviados'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                {orders.map((ord) => {
+                  const isExpanded = expandedUserOrderId === ord.id;
+                  const parsed = parseOrderItemsSummary(ord.itemsSummary);
+                  return (
+                    <div
+                      key={ord.id}
+                      className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedUserOrderId(isExpanded ? null : ord.id)
+                        }
+                        className="w-full text-left space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {ord.levelLabel}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              STATUS_TEXT_CLASS[ord.status]
+                            }`}
+                          >
+                            {STATUS_LABELS[ord.status]}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-mono text-slate-600 dark:text-slate-400">
+                            {ord.peopleCount}{' '}
+                            {ord.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                            {formatNumber(ord.unitsCount)} un
+                          </span>
+                          <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                            {formatBRL(ord.finalTotalPrice)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                          {isExpanded
+                            ? 'Ocultar itens do pedido'
+                            : `Ver itens enviados (${parsed.length})`}
+                        </div>
+                      </button>
+
+                      {isExpanded && parsed.length > 0 && (
+                        <div className="border-t border-slate-200 dark:border-slate-800 pt-2 space-y-1">
+                          {parsed.map((it, idx) => (
+                            <div
+                              key={`${ord.id}-u-${idx}`}
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="truncate text-slate-700 dark:text-slate-300">
+                                {it.name}
+                                {it.brand ? ` (${it.brand})` : ''}
+                              </span>
+                              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 shrink-0">
+                                {it.quantity} {it.unitLabel}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           {/* Admin-only Real-Time Aggregation by Grade Level */}
           {isAnyAdmin && (
             <section
@@ -655,7 +1087,7 @@ export function DatabaseSpreadsheetView({
                     Agregado por Nível Escolar (Exclusivo Administradores)
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-400">
-                    Todos os pedidos enviados por usuários via navegador ou celular são somados aqui em tempo real por nível.
+                    Todos os pedidos enviados por usuários via navegador ou celular são somados aqui em tempo real por turma e nível.
                   </p>
                 </div>
                 <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400 shrink-0">
@@ -671,10 +1103,10 @@ export function DatabaseSpreadsheetView({
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
                     {aggregatedByLevel.map((lvl) => {
-                      const isExpanded = expandedLevelKey === lvl.levelKey;
+                      const isExpanded = expandedLevelKey === lvl.groupKey;
                       return (
                         <div
-                          key={lvl.levelKey}
+                          key={lvl.groupKey}
                           className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2"
                         >
                           <div className="flex items-start justify-between gap-2">
@@ -711,7 +1143,7 @@ export function DatabaseSpreadsheetView({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setExpandedLevelKey(isExpanded ? null : lvl.levelKey)
+                                  setExpandedLevelKey(isExpanded ? null : lvl.groupKey)
                                 }
                                 className="text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:underline"
                               >
@@ -729,7 +1161,7 @@ export function DatabaseSpreadsheetView({
                   {expandedLevelKey && (
                     (() => {
                       const activeLvl = aggregatedByLevel.find(
-                        (l) => l.levelKey === expandedLevelKey
+                        (l) => l.groupKey === expandedLevelKey
                       );
                       if (!activeLvl) return null;
                       return (
