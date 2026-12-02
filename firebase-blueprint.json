@@ -104,7 +104,11 @@
         },
         "itemsSummary": {
           "type": "string",
-          "maxLength": 2000
+          "maxLength": 100000
+        },
+        "levels": {
+          "type": "array",
+          "description": "Discriminated per-level breakdown of all grade levels ordered by this user inside their single unique order."
         },
         "createdAt": {
           "type": "string",

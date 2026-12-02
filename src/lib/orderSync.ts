@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDocs,
   query,
@@ -8,15 +9,18 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { GRADE_LEVEL_META } from '../data/catalog';
+import { compareItemNamesAlpha, GRADE_LEVEL_META } from '../data/catalog';
 import {
   GradeLevelKey,
   GradeList,
+  OrderLevelEntry,
+  OrderLevelItem,
   OrderStatus,
   SpreadsheetOrder,
   UserAccount,
 } from '../types/stationery';
 import { calculateListSummary } from '../utils/calculations';
+import { extractOrderLevelEntries } from '../utils/orderAggregation';
 import { db } from './firebase';
 
 export function formatFirestoreActionError(err: unknown): string {
@@ -62,7 +66,12 @@ function safeLevelKey(key: GradeLevelKey): GradeLevelKey {
   return VALID_LEVEL_KEYS.includes(key) ? key : 'personalizado';
 }
 
-function clampNumber(val: number, min: number, max: number, decimals?: number): number {
+function clampNumber(
+  val: number,
+  min: number,
+  max: number,
+  decimals?: number
+): number {
   const safe = Number.isFinite(val) ? val : min;
   const clamped = Math.max(min, Math.min(max, safe));
   if (typeof decimals === 'number') {
@@ -74,39 +83,30 @@ function clampNumber(val: number, min: number, max: number, decimals?: number): 
 const normalizeClass = (val: string) =>
   val.trim().toLowerCase().replace(/\s+/g, ' ');
 
+const levelEntryKey = (levelKey: GradeLevelKey, levelLabel: string) =>
+  `${safeLevelKey(levelKey)}__${normalizeClass(levelLabel)}`;
+
 export interface SendOrderResult {
   ok: boolean;
   mode?: 'created' | 'updated';
   message: string;
 }
 
-export async function sendListToOrdersDatabase(params: {
-  currentUser: UserAccount;
-  activeList: GradeList;
-  discountPercent: number;
-  orders: SpreadsheetOrder[];
-}): Promise<SendOrderResult> {
-  const { currentUser, activeList, discountPercent, orders } = params;
-
-  const activeItemsList = activeList.items.filter((i) => i.quantityPerChild > 0);
-  if (activeItemsList.length === 0) {
-    return {
-      ok: false,
-      message:
-        'Adicione pelo menos 1 item com quantidade maior que zero na lista antes de enviar para o administrador.',
-    };
-  }
-
-  const levelKey = safeLevelKey(activeList.levelKey);
+function buildLevelEntryFromList(
+  list: GradeList,
+  discountPercent: number
+): OrderLevelEntry {
+  const activeItemsList = list.items.filter((i) => i.quantityPerChild > 0);
+  const levelKey = safeLevelKey(list.levelKey);
   const safeLevelLabel =
-    activeList.levelLabel.trim().slice(0, 120) ||
+    list.levelLabel.trim().slice(0, 120) ||
     GRADE_LEVEL_META[levelKey]?.shortName ||
     'Lista Escolar';
-  const safePeopleCount = clampNumber(activeList.peopleCount, 1, 999);
+  const safePeopleCount = clampNumber(list.peopleCount, 1, 999);
   const safeDiscountPercent = clampNumber(discountPercent, 0, 90, 2);
 
   const normalizedList: GradeList = {
-    ...activeList,
+    ...list,
     levelKey,
     levelLabel: safeLevelLabel,
     peopleCount: safePeopleCount,
@@ -119,162 +119,332 @@ export async function sendListToOrdersDatabase(params: {
 
   const summary = calculateListSummary(normalizedList, safeDiscountPercent);
 
-  const activeItemsText = normalizedList.items
-    .map(
-      (i) =>
-        `${Math.max(1, Math.round(i.quantityPerChild * safePeopleCount))} ${
-          (i.unitLabel || 'un').trim() || 'un'
-        } ${i.name.trim()}${i.brand?.trim() ? ` (${i.brand.trim()})` : ''}`
-    )
-    .join('; ')
-    .slice(0, 1900);
+  const items: OrderLevelItem[] = [...normalizedList.items]
+    .sort((a, b) => compareItemNamesAlpha(a.name, b.name))
+    .map((i) => ({
+      name: i.name.trim().slice(0, 180) || 'Material',
+      brand: (i.brand || '').trim().slice(0, 80),
+      unitLabel: (i.unitLabel || 'un').trim().slice(0, 20) || 'un',
+      quantityPerChild: clampNumber(i.quantityPerChild, 1, 999),
+      totalQuantity: clampNumber(
+        Math.round(i.quantityPerChild * safePeopleCount),
+        1,
+        999000
+      ),
+      unitPrice: clampNumber(i.unitPrice, 0, 1000000, 2),
+    }));
 
-  // Check local orders first, then query server owner orders if needed to avoid duplicates
-  let ownerOrders = orders.filter((o) => o.ownerId === currentUser.uid);
-  if (ownerOrders.length === 0) {
-    try {
-      const snap = await getDocs(
-        query(collection(db, 'orders'), where('ownerId', '==', currentUser.uid))
-      );
-      ownerOrders = snap.docs.map((d) => d.data() as SpreadsheetOrder);
-    } catch {
-      // Fall back to empty list if server check fails; create path will still execute
+  return {
+    levelKey,
+    levelLabel: safeLevelLabel,
+    peopleCount: safePeopleCount,
+    itemsCount: clampNumber(summary.activeItemsCount, 0, 5000),
+    unitsCount: clampNumber(summary.totalPhysicalUnits, 0, 1000000),
+    unitListPrice: clampNumber(summary.perChildFinalTotal, 0, 10000000, 2),
+    discountPercent: safeDiscountPercent,
+    finalTotalPrice: clampNumber(summary.groupFinalTotal, 0, 100000000, 2),
+    items,
+  };
+}
+
+function mergeSameLevelEntries(
+  existing: OrderLevelEntry,
+  incoming: OrderLevelEntry,
+  allowIncrementalSum: boolean
+): OrderLevelEntry {
+  if (!allowIncrementalSum || existing.items.length === 0) {
+    return incoming;
+  }
+
+  const incomingNames = new Set(
+    incoming.items.map((i) => i.name.trim().toLowerCase())
+  );
+  const hasOverlap = existing.items.some((ei) =>
+    incomingNames.has(ei.name.trim().toLowerCase())
+  );
+
+  if (hasOverlap) {
+    return incoming;
+  }
+
+  const mergedMap = new Map<string, OrderLevelItem>();
+  for (const item of [...existing.items, ...incoming.items]) {
+    const k = `${item.name.trim().toLowerCase()}__${item.brand
+      .trim()
+      .toLowerCase()}__${item.unitLabel.trim().toLowerCase()}`;
+    const prev = mergedMap.get(k);
+    if (prev) {
+      prev.totalQuantity += item.totalQuantity;
+      prev.quantityPerChild += item.quantityPerChild;
+      if (item.unitPrice > 0) prev.unitPrice = item.unitPrice;
+    } else {
+      mergedMap.set(k, { ...item });
     }
   }
 
-  const existingSameClass = ownerOrders.find(
-    (o) =>
-      o.ownerId === currentUser.uid &&
-      o.status === 'pendente' &&
-      o.levelKey === levelKey &&
-      normalizeClass(o.levelLabel) === normalizeClass(safeLevelLabel)
+  const mergedItems = Array.from(mergedMap.values()).sort((a, b) =>
+    compareItemNamesAlpha(a.name, b.name)
+  );
+  const mergedPeople = clampNumber(
+    Math.max(existing.peopleCount, incoming.peopleCount),
+    1,
+    10000
+  );
+  const mergedUnits = clampNumber(
+    existing.unitsCount + incoming.unitsCount,
+    0,
+    1000000
+  );
+  const mergedUnitListPrice = clampNumber(
+    existing.unitListPrice + incoming.unitListPrice,
+    0,
+    10000000,
+    2
+  );
+  const mergedFinalTotal = clampNumber(
+    existing.finalTotalPrice + incoming.finalTotalPrice,
+    0,
+    100000000,
+    2
   );
 
-  if (existingSameClass) {
-    const parseSummary = (text: string) =>
-      text
-        .split(';')
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .map((p) => {
-          const m = p.match(/^(\d+)\s+(\S+)\s+(.+?)(?:\s+\(([^()]+)\))?$/);
-          if (m) {
-            return {
-              quantity: Math.max(1, parseInt(m[1], 10) || 1),
-              unitLabel: m[2].trim(),
-              name: m[3].trim(),
-              brand: (m[4] || '').trim(),
-            };
-          }
-          return { quantity: 1, unitLabel: 'un', name: p, brand: '' };
-        });
+  return {
+    levelKey: incoming.levelKey,
+    levelLabel: incoming.levelLabel,
+    peopleCount: mergedPeople,
+    itemsCount: clampNumber(mergedItems.length, 0, 5000),
+    unitsCount: mergedUnits,
+    unitListPrice: mergedUnitListPrice,
+    discountPercent: incoming.discountPercent,
+    finalTotalPrice: mergedFinalTotal,
+    items: mergedItems,
+  };
+}
 
-    const existingParsed = parseSummary(existingSameClass.itemsSummary || '');
-    const activeNamesSet = new Set(
-      normalizedList.items.map((i) => i.name.trim().toLowerCase())
-    );
-    const hasOverlapWithExisting = existingParsed.some((ep) =>
-      activeNamesSet.has(ep.name.trim().toLowerCase())
-    );
+function buildUnifiedOrderStats(
+  levels: OrderLevelEntry[],
+  fallbackDiscountPercent: number
+) {
+  const rankOrder: GradeLevelKey[] = [
+    'infantil',
+    'fund1',
+    'fund2',
+    'medio',
+    'personalizado',
+  ];
+  const sortedLevels = [...levels].sort((a, b) => {
+    const ra = rankOrder.indexOf(a.levelKey);
+    const rb = rankOrder.indexOf(b.levelKey);
+    if (ra !== rb) return ra - rb;
+    return a.levelLabel.localeCompare(b.levelLabel, 'pt-BR', {
+      sensitivity: 'base',
+      numeric: true,
+    });
+  });
 
-    let nextItemsCount = clampNumber(summary.activeItemsCount, 0, 500);
-    let nextUnitsCount = clampNumber(summary.totalPhysicalUnits, 0, 100000);
-    let nextUnitListPrice = clampNumber(summary.perChildFinalTotal, 0, 1000000, 2);
-    let nextFinalTotalPrice = clampNumber(summary.groupFinalTotal, 0, 100000000, 2);
-    let nextPeopleCount = safePeopleCount;
-    let nextItemsSummary = activeItemsText;
+  const totalPeople = clampNumber(
+    sortedLevels.reduce((acc, l) => acc + l.peopleCount, 0),
+    1,
+    10000
+  );
+  const totalItemsCount = clampNumber(
+    sortedLevels.reduce((acc, l) => acc + l.itemsCount, 0),
+    0,
+    5000
+  );
+  const totalUnitsCount = clampNumber(
+    sortedLevels.reduce((acc, l) => acc + l.unitsCount, 0),
+    0,
+    1000000
+  );
+  const totalFinalPrice = clampNumber(
+    sortedLevels.reduce((acc, l) => acc + l.finalTotalPrice, 0),
+    0,
+    100000000,
+    2
+  );
+  const unitListPrice =
+    sortedLevels.length === 1
+      ? clampNumber(sortedLevels[0].unitListPrice, 0, 10000000, 2)
+      : clampNumber(
+          totalPeople > 0 ? totalFinalPrice / totalPeople : 0,
+          0,
+          10000000,
+          2
+        );
+  const safeDiscount = clampNumber(
+    sortedLevels[0]?.discountPercent ?? fallbackDiscountPercent,
+    0,
+    90,
+    2
+  );
 
-    if (!hasOverlapWithExisting && existingParsed.length > 0) {
-      const merged = new Map<
-        string,
-        { quantity: number; unitLabel: string; name: string; brand: string }
-      >();
-      for (const ep of existingParsed) {
-        const k = `${ep.name.toLowerCase()}__${ep.brand.toLowerCase()}__${ep.unitLabel.toLowerCase()}`;
-        const prev = merged.get(k);
-        if (prev) {
-          prev.quantity += ep.quantity;
-        } else {
-          merged.set(k, { ...ep });
-        }
-      }
-      for (const item of normalizedList.items) {
-        const k = `${item.name.trim().toLowerCase()}__${(item.brand || '')
-          .trim()
-          .toLowerCase()}__${(item.unitLabel || 'un').trim().toLowerCase()}`;
-        const addQty = Math.max(1, Math.round(item.quantityPerChild * safePeopleCount));
-        const prev = merged.get(k);
-        if (prev) {
-          prev.quantity += addQty;
-        } else {
-          merged.set(k, {
-            quantity: addQty,
-            unitLabel: (item.unitLabel || 'un').trim() || 'un',
-            name: item.name.trim(),
-            brand: (item.brand || '').trim(),
-          });
-        }
-      }
+  const uniqueKeys = new Set(sortedLevels.map((l) => l.levelKey));
+  const unifiedLevelKey: GradeLevelKey =
+    uniqueKeys.size === 1
+      ? sortedLevels[0].levelKey
+      : 'personalizado';
+  const unifiedLevelLabel =
+    sortedLevels.map((l) => l.levelLabel).join(' + ').slice(0, 120) ||
+    'Lista Escolar';
 
-      nextItemsCount = clampNumber(merged.size, 0, 500);
-      nextUnitsCount = clampNumber(
-        (existingSameClass.unitsCount || 0) + summary.totalPhysicalUnits,
-        0,
-        100000
-      );
-      nextUnitListPrice = clampNumber(
-        (existingSameClass.unitListPrice || 0) + summary.perChildFinalTotal,
-        0,
-        1000000,
-        2
-      );
-      nextFinalTotalPrice = clampNumber(
-        (existingSameClass.finalTotalPrice || 0) + summary.groupFinalTotal,
-        0,
-        100000000,
-        2
-      );
-      nextPeopleCount = clampNumber(
-        Math.max(existingSameClass.peopleCount || 1, safePeopleCount),
-        1,
-        999
-      );
-      nextItemsSummary = Array.from(merged.values())
+  const itemsSummary = sortedLevels
+    .map((lvl) => {
+      const itemsText = lvl.items
         .map(
-          (m) =>
-            `${m.quantity} ${m.unitLabel} ${m.name}${
-              m.brand ? ` (${m.brand})` : ''
+          (i) =>
+            `${i.totalQuantity} ${i.unitLabel} ${i.name}${
+              i.brand ? ` (${i.brand})` : ''
             }`
         )
-        .join('; ')
-        .slice(0, 1900);
+        .join('; ');
+      return sortedLevels.length > 1
+        ? `[${lvl.levelLabel}] ${itemsText}`
+        : itemsText;
+    })
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 95000);
+
+  return {
+    levels: sortedLevels,
+    levelKey: unifiedLevelKey,
+    levelLabel: unifiedLevelLabel,
+    peopleCount: totalPeople,
+    itemsCount: totalItemsCount,
+    unitsCount: totalUnitsCount,
+    unitListPrice,
+    discountPercent: safeDiscount,
+    finalTotalPrice: totalFinalPrice,
+    itemsSummary,
+  };
+}
+
+async function fetchOwnerOrders(
+  ownerId: string,
+  fallbackOrders: SpreadsheetOrder[]
+): Promise<SpreadsheetOrder[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'orders'), where('ownerId', '==', ownerId))
+    );
+    return snap.docs.map((d) => d.data() as SpreadsheetOrder);
+  } catch {
+    return fallbackOrders.filter((o) => o.ownerId === ownerId);
+  }
+}
+
+async function upsertUnifiedUserOrder(params: {
+  currentUser: UserAccount;
+  listsToSend: GradeList[];
+  discountPercent: number;
+  orders: SpreadsheetOrder[];
+  allowIncrementalSum: boolean;
+}): Promise<SendOrderResult> {
+  const { currentUser, listsToSend, discountPercent, orders, allowIncrementalSum } =
+    params;
+
+  const filled = listsToSend.filter((l) =>
+    l.items.some((i) => i.quantityPerChild > 0)
+  );
+
+  if (filled.length === 0) {
+    return {
+      ok: false,
+      message:
+        'Adicione pelo menos 1 item com quantidade maior que zero na lista antes de enviar para o administrador.',
+    };
+  }
+
+  const safeDiscountPercent = clampNumber(discountPercent, 0, 90, 2);
+  const ownerOrders = await fetchOwnerOrders(currentUser.uid, orders);
+  const pendingOrders = ownerOrders.filter((o) => o.status === 'pendente');
+
+  const safeUid =
+    currentUser.uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'user';
+  const deterministicId = `ord_user_${safeUid}`;
+
+  // Build map of existing level entries from all pending orders of this user
+  const mergedLevelsMap = new Map<string, OrderLevelEntry>();
+  for (const existingOrder of pendingOrders) {
+    const extracted = extractOrderLevelEntries(existingOrder);
+    for (const entry of extracted) {
+      if (entry.items.length === 0 && entry.unitsCount === 0) continue;
+      const key = levelEntryKey(entry.levelKey, entry.levelLabel);
+      const prev = mergedLevelsMap.get(key);
+      if (prev) {
+        mergedLevelsMap.set(key, mergeSameLevelEntries(prev, entry, true));
+      } else {
+        mergedLevelsMap.set(key, entry);
+      }
     }
+  }
+
+  const sentNames: string[] = [];
+  for (const list of filled) {
+    const incomingEntry = buildLevelEntryFromList(list, safeDiscountPercent);
+    sentNames.push(incomingEntry.levelLabel);
+    const key = levelEntryKey(incomingEntry.levelKey, incomingEntry.levelLabel);
+    const existingEntry = mergedLevelsMap.get(key);
+    if (existingEntry) {
+      mergedLevelsMap.set(
+        key,
+        mergeSameLevelEntries(existingEntry, incomingEntry, allowIncrementalSum)
+      );
+    } else {
+      mergedLevelsMap.set(key, incomingEntry);
+    }
+  }
+
+  const unified = buildUnifiedOrderStats(
+    Array.from(mergedLevelsMap.values()),
+    safeDiscountPercent
+  );
+
+  const safeOwnerName =
+    (currentUser.displayName || '').trim().slice(0, 100) || 'Participante';
+  const rawEmail = (currentUser.email || '').trim().slice(0, 150);
+  const safeOwnerEmail =
+    rawEmail.length >= 3 ? rawEmail : 'participante@listacoletiva.local';
+
+  if (pendingOrders.length > 0) {
+    const primaryOrder =
+      pendingOrders.find((o) => o.id === deterministicId) ?? pendingOrders[0];
+    const extraPendingOrders = pendingOrders.filter(
+      (o) => o.id !== primaryOrder.id
+    );
 
     const updatePayload = {
-      levelKey,
-      levelLabel: safeLevelLabel,
-      peopleCount: nextPeopleCount,
-      itemsCount: nextItemsCount,
-      unitsCount: nextUnitsCount,
-      unitListPrice: nextUnitListPrice,
-      discountPercent: safeDiscountPercent,
-      finalTotalPrice: nextFinalTotalPrice,
-      itemsSummary: nextItemsSummary,
+      levelKey: unified.levelKey,
+      levelLabel: unified.levelLabel,
+      peopleCount: unified.peopleCount,
+      itemsCount: unified.itemsCount,
+      unitsCount: unified.unitsCount,
+      unitListPrice: unified.unitListPrice,
+      discountPercent: unified.discountPercent,
+      finalTotalPrice: unified.finalTotalPrice,
+      itemsSummary: unified.itemsSummary,
+      levels: unified.levels,
       updatedAt: serverTimestamp(),
     };
 
     try {
-      await updateDoc(
-        doc(db, 'orders', existingSameClass.id),
-        updatePayload
-      );
+      await updateDoc(doc(db, 'orders', primaryOrder.id), updatePayload);
+      for (const extra of extraPendingOrders) {
+        await deleteDoc(doc(db, 'orders', extra.id)).catch(() => {});
+      }
       return {
         ok: true,
         mode: 'updated',
-        message: `Pedido da turma "${safeLevelLabel}" atualizado e enviado ao administrador.`,
+        message:
+          unified.levels.length > 1
+            ? `Pedido único atualizado com ${unified.levels.length} níveis (${unified.levels
+                .map((l) => l.levelLabel)
+                .join(', ')}) e enviado ao administrador.`
+            : `Pedido de "${sentNames[0]}" atualizado e enviado ao administrador.`,
       };
     } catch (err) {
-      console.error('Erro ao atualizar pedido na planilha:', err);
+      console.error('Erro ao atualizar pedido único na planilha:', err);
       return {
         ok: false,
         message: formatFirestoreActionError(err),
@@ -282,47 +452,66 @@ export async function sendListToOrdersDatabase(params: {
     }
   }
 
-  const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const safeOwnerName =
-    (currentUser.displayName || '').trim().slice(0, 100) || 'Participante';
-  const rawEmail = (currentUser.email || '').trim().slice(0, 150);
-  const safeOwnerEmail =
-    rawEmail.length >= 3 ? rawEmail : 'participante@listacoletiva.local';
+  const idTakenByNonPending = ownerOrders.some((o) => o.id === deterministicId);
+  const newOrderId = idTakenByNonPending
+    ? `${deterministicId.slice(0, 110)}_${Date.now()}`
+    : deterministicId;
 
-  const payload = {
-    id: orderId,
+  const createPayload = {
+    id: newOrderId,
     ownerId: currentUser.uid,
     ownerName: safeOwnerName,
     ownerEmail: safeOwnerEmail,
-    levelKey,
-    levelLabel: safeLevelLabel,
-    peopleCount: safePeopleCount,
-    itemsCount: clampNumber(summary.activeItemsCount, 0, 500),
-    unitsCount: clampNumber(summary.totalPhysicalUnits, 0, 100000),
-    unitListPrice: clampNumber(summary.perChildFinalTotal, 0, 1000000, 2),
-    discountPercent: safeDiscountPercent,
-    finalTotalPrice: clampNumber(summary.groupFinalTotal, 0, 100000000, 2),
+    levelKey: unified.levelKey,
+    levelLabel: unified.levelLabel,
+    peopleCount: unified.peopleCount,
+    itemsCount: unified.itemsCount,
+    unitsCount: unified.unitsCount,
+    unitListPrice: unified.unitListPrice,
+    discountPercent: unified.discountPercent,
+    finalTotalPrice: unified.finalTotalPrice,
     status: 'pendente' as OrderStatus,
     notes: '',
-    itemsSummary: activeItemsText,
+    itemsSummary: unified.itemsSummary,
+    levels: unified.levels,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 
   try {
-    await setDoc(doc(db, 'orders', orderId), payload);
+    await setDoc(doc(db, 'orders', newOrderId), createPayload);
     return {
       ok: true,
       mode: 'created',
-      message: `Pedido da turma "${safeLevelLabel}" enviado para o administrador com sucesso.`,
+      message:
+        unified.levels.length > 1
+          ? `Pedido único criado com ${unified.levels.length} níveis (${sentNames.join(
+              ', '
+            )}) e enviado para o administrador.`
+          : `Pedido de "${sentNames[0]}" enviado para o administrador com sucesso.`,
     };
   } catch (err) {
-    console.error('Erro ao criar pedido na planilha:', err);
+    console.error('Erro ao criar pedido único na planilha:', err);
     return {
       ok: false,
       message: formatFirestoreActionError(err),
     };
   }
+}
+
+export async function sendListToOrdersDatabase(params: {
+  currentUser: UserAccount;
+  activeList: GradeList;
+  discountPercent: number;
+  orders: SpreadsheetOrder[];
+}): Promise<SendOrderResult> {
+  return upsertUnifiedUserOrder({
+    currentUser: params.currentUser,
+    listsToSend: [params.activeList],
+    discountPercent: params.discountPercent,
+    orders: params.orders,
+    allowIncrementalSum: true,
+  });
 }
 
 export async function sendAllFilledListsToOrdersDatabase(params: {
@@ -331,65 +520,13 @@ export async function sendAllFilledListsToOrdersDatabase(params: {
   discountPercent: number;
   orders: SpreadsheetOrder[];
 }): Promise<SendOrderResult> {
-  const { currentUser, lists, discountPercent, orders } = params;
-  const filledLists = lists.filter((l) =>
-    l.items.some((item) => item.quantityPerChild > 0)
-  );
-
-  if (filledLists.length === 0) {
-    return {
-      ok: false,
-      message:
-        'Adicione pelo menos 1 item em alguma turma antes de enviar seus pedidos para o administrador.',
-    };
-  }
-
-  let ownerOrders = orders.filter((o) => o.ownerId === currentUser.uid);
-  if (ownerOrders.length === 0) {
-    try {
-      const snap = await getDocs(
-        query(collection(db, 'orders'), where('ownerId', '==', currentUser.uid))
-      );
-      ownerOrders = snap.docs.map((d) => d.data() as SpreadsheetOrder);
-    } catch {
-      // Non-blocking fallback
-    }
-  }
-
-  let sentCount = 0;
-  let createdCount = 0;
-  let updatedCount = 0;
-  const sentNames: string[] = [];
-
-  for (const list of filledLists) {
-    const res = await sendListToOrdersDatabase({
-      currentUser,
-      activeList: list,
-      discountPercent,
-      orders: ownerOrders,
-    });
-    if (!res.ok) {
-      return res;
-    }
-    sentCount += 1;
-    if (res.mode === 'created') createdCount += 1;
-    if (res.mode === 'updated') updatedCount += 1;
-    sentNames.push(list.levelLabel);
-  }
-
-  if (sentCount === 1) {
-    return {
-      ok: true,
-      mode: createdCount > 0 ? 'created' : 'updated',
-      message: `Sua lista de "${sentNames[0]}" foi enviada para o administrador com sucesso.`,
-    };
-  }
-
-  return {
-    ok: true,
-    mode: createdCount > 0 ? 'created' : 'updated',
-    message: `${sentCount} listas enviadas para o administrador (${sentNames.join(', ')}).`,
-  };
+  return upsertUnifiedUserOrder({
+    currentUser: params.currentUser,
+    listsToSend: params.lists,
+    discountPercent: params.discountPercent,
+    orders: params.orders,
+    allowIncrementalSum: false,
+  });
 }
 
 export async function createManualOrderRow(params: {
@@ -425,6 +562,7 @@ export async function createManualOrderRow(params: {
     status: 'pendente' as OrderStatus,
     notes: 'Pedido manual na planilha',
     itemsSummary: '',
+    levels: [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };

@@ -59,6 +59,27 @@ export interface UserAccount {
 
 export type OrderStatus = 'pendente' | 'confirmado' | 'pago' | 'entregue';
 
+export interface OrderLevelItem {
+  name: string;
+  brand: string;
+  unitLabel: string;
+  quantityPerChild: number;
+  totalQuantity: number;
+  unitPrice: number;
+}
+
+export interface OrderLevelEntry {
+  levelKey: GradeLevelKey;
+  levelLabel: string;
+  peopleCount: number;
+  itemsCount: number;
+  unitsCount: number;
+  unitListPrice: number;
+  discountPercent: number;
+  finalTotalPrice: number;
+  items: OrderLevelItem[];
+}
+
 export interface SpreadsheetOrder {
   id: string;
   ownerId: string;
@@ -75,6 +96,7 @@ export interface SpreadsheetOrder {
   status: OrderStatus;
   notes: string;
   itemsSummary: string;
+  levels?: OrderLevelEntry[];
   createdAt?: unknown;
   updatedAt?: unknown;
 }

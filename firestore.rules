@@ -83,7 +83,7 @@ service cloud.firestore {
           'id', 'ownerId', 'ownerName', 'ownerEmail', 'levelKey', 'levelLabel',
           'peopleCount', 'itemsCount', 'unitsCount', 'unitListPrice',
           'discountPercent', 'finalTotalPrice', 'status', 'notes', 'itemsSummary',
-          'createdAt', 'updatedAt'
+          'levels', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidId(data.ownerId)
@@ -91,15 +91,16 @@ service cloud.firestore {
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 150
         && data.levelKey in ['infantil', 'fund1', 'fund2', 'medio', 'personalizado']
         && data.levelLabel is string && data.levelLabel.size() >= 1 && data.levelLabel.size() <= 120
-        && data.peopleCount is number && data.peopleCount >= 1 && data.peopleCount <= 999
-        && data.itemsCount is number && data.itemsCount >= 0 && data.itemsCount <= 500
-        && data.unitsCount is number && data.unitsCount >= 0 && data.unitsCount <= 100000
-        && data.unitListPrice is number && data.unitListPrice >= 0 && data.unitListPrice <= 1000000
+        && data.peopleCount is number && data.peopleCount >= 1 && data.peopleCount <= 10000
+        && data.itemsCount is number && data.itemsCount >= 0 && data.itemsCount <= 5000
+        && data.unitsCount is number && data.unitsCount >= 0 && data.unitsCount <= 1000000
+        && data.unitListPrice is number && data.unitListPrice >= 0 && data.unitListPrice <= 10000000
         && data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 90
         && data.finalTotalPrice is number && data.finalTotalPrice >= 0 && data.finalTotalPrice <= 100000000
         && data.status in ['pendente', 'confirmado', 'pago', 'entregue']
         && data.notes is string && data.notes.size() <= 500
-        && data.itemsSummary is string && data.itemsSummary.size() <= 2000
+        && data.itemsSummary is string && data.itemsSummary.size() <= 100000
+        && (!('levels' in data) || (data.levels is list && data.levels.size() <= 30 && (data.levels.size() == 0 || data.levels[0] is map)))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -109,7 +110,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['ownerId', 'activeListId', 'lists', 'discountConfig', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.activeListId is string && data.activeListId.size() >= 1 && data.activeListId.size() <= 128
-        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 12
+        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 25
         && data.lists[0] is map
         && data.discountConfig is map
         && data.updatedAt is timestamp;
@@ -121,7 +122,7 @@ service cloud.firestore {
         && isValidId(data.id)
         && isValidId(data.updatedBy)
         && data.activeListId is string && data.activeListId.size() >= 1 && data.activeListId.size() <= 128
-        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 12
+        && data.lists is list && data.lists.size() >= 1 && data.lists.size() <= 25
         && data.lists[0] is map
         && data.discountConfig is map
         && data.updatedAt is timestamp;
@@ -248,14 +249,14 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'ownerName', 'ownerEmail', 'levelKey', 'levelLabel', 'peopleCount',
               'itemsCount', 'unitsCount', 'unitListPrice', 'discountPercent',
-              'finalTotalPrice', 'status', 'notes', 'itemsSummary', 'updatedAt'
+              'finalTotalPrice', 'status', 'notes', 'itemsSummary', 'levels', 'updatedAt'
             ])
           ) || (
             isAnyAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'levelKey', 'levelLabel', 'peopleCount', 'itemsCount', 'unitsCount',
               'unitListPrice', 'discountPercent', 'finalTotalPrice', 'status',
-              'notes', 'itemsSummary', 'updatedAt'
+              'notes', 'itemsSummary', 'levels', 'updatedAt'
             ])
           ) || (
             existing().ownerId == request.auth.uid
@@ -263,7 +264,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'levelKey', 'levelLabel', 'peopleCount', 'itemsCount', 'unitsCount',
               'unitListPrice', 'discountPercent', 'finalTotalPrice', 'notes',
-              'itemsSummary', 'updatedAt'
+              'itemsSummary', 'levels', 'updatedAt'
             ])
           )
         );

@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
+  Check,
+  CheckSquare,
   Minus,
   Plus,
   Search,
   Send,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -22,6 +26,7 @@ import {
   StationeryItem,
 } from '../types/stationery';
 import { formatBRL, formatNumber } from '../utils/calculations';
+import { extractOrderLevelEntries } from '../utils/orderAggregation';
 
 interface PriceInputProps {
   value: number;
@@ -99,6 +104,10 @@ interface StationeryTableProps {
     listId: string,
     item: Omit<StationeryItem, 'id' | 'custom'>
   ) => void;
+  onAddMultipleItems?: (
+    listId: string,
+    items: Omit<StationeryItem, 'id' | 'custom'>[]
+  ) => void;
   onDeleteItem: (listId: string, itemId: string) => void;
   onLoadLevelSuggestions: (listId: string) => void;
   onClearList: (listId: string) => void;
@@ -107,6 +116,8 @@ interface StationeryTableProps {
   onOpenSpreadsheet?: () => void;
 }
 
+const UNIT_OPTIONS = ['un', 'cx', 'pct', 'bloco', 'kit', 'rl', 'resma', 'fr'];
+
 export function StationeryTable({
   list,
   allLists,
@@ -114,6 +125,7 @@ export function StationeryTable({
   discountPercent,
   onUpdateItem,
   onAddCustomItem,
+  onAddMultipleItems,
   onDeleteItem,
   onLoadLevelSuggestions,
   onClearList,
@@ -130,6 +142,11 @@ export function StationeryTable({
   const [newBrand, setNewBrand] = useState('');
   const [newQtyText, setNewQtyText] = useState('1');
   const [newPrice, setNewPrice] = useState('');
+  const [showNameDropdown, setShowNameDropdown] = useState(false);
+  const [showCatalogPicker, setShowCatalogPicker] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogCategory, setCatalogCategory] = useState<CategoryId | 'all'>('all');
+  const [selectedCatalogIds, setSelectedCatalogIds] = useState<string[]>([]);
   const [sendingOrder, setSendingOrder] = useState(false);
   const [actionStatus, setActionStatus] = useState<{
     ok: boolean;
@@ -145,8 +162,26 @@ export function StationeryTable({
     setActionStatus({ ok, message, fromSend });
   };
 
+  const nameSuggestions = useMemo(() => {
+    const q = newName.trim().toLowerCase();
+    if (!q) return MASTER_CATALOG.slice(0, 8);
+    return MASTER_CATALOG.filter((c) =>
+      c.name.toLowerCase().includes(q)
+    ).slice(0, 10);
+  }, [newName]);
+
+  const applyCatalogSuggestion = (match: (typeof MASTER_CATALOG)[number]) => {
+    setNewName(match.name);
+    setNewCategory(match.category);
+    setNewUnit(match.unitLabel);
+    setNewBrand(match.defaultBrand);
+    setNewPrice(match.defaultPrice.toFixed(2).replace('.', ','));
+    setShowNameDropdown(false);
+  };
+
   const handleNameChange = (val: string) => {
     setNewName(val);
+    setShowNameDropdown(true);
     const match = MASTER_CATALOG.find(
       (c) => c.name.toLowerCase() === val.trim().toLowerCase()
     );
@@ -183,10 +218,98 @@ export function StationeryTable({
     setSelectedCategory('all');
     setNewName('');
     setNewBrand('');
+    setNewUnit('un');
     setNewQtyText('1');
     setNewPrice('');
+    setShowNameDropdown(false);
     showActionStatus(true, `"${trimmed}" acrescentado na lista ${list.levelLabel}.`);
     nameInputRef.current?.focus();
+  };
+
+  const existingNamesSet = useMemo(
+    () => new Set(list.items.map((i) => i.name.trim().toLowerCase())),
+    [list.items]
+  );
+
+  const filteredCatalog = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    return MASTER_CATALOG.filter((item) => {
+      if (catalogCategory !== 'all' && item.category !== catalogCategory) {
+        return false;
+      }
+      if (q) {
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.defaultBrand.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [catalogSearch, catalogCategory]);
+
+  const handleAddSingleFromCatalog = (item: (typeof MASTER_CATALOG)[number]) => {
+    onAddCustomItem(list.id, {
+      name: item.name,
+      category: item.category,
+      unitLabel: item.unitLabel,
+      brand: item.defaultBrand,
+      quantityPerChild: Math.max(1, item.presets[list.levelKey] || 1),
+      unitPrice: item.defaultPrice,
+    });
+    showActionStatus(true, `"${item.name}" acrescentado na lista ${list.levelLabel}.`);
+  };
+
+  const handleAddSelectedCatalogItems = () => {
+    const chosen = MASTER_CATALOG.filter((c) => selectedCatalogIds.includes(c.id));
+    if (chosen.length === 0) return;
+    const payloads = chosen.map((item) => ({
+      name: item.name,
+      category: item.category,
+      unitLabel: item.unitLabel,
+      brand: item.defaultBrand,
+      quantityPerChild: Math.max(1, item.presets[list.levelKey] || 1),
+      unitPrice: item.defaultPrice,
+    }));
+    if (onAddMultipleItems) {
+      onAddMultipleItems(list.id, payloads);
+    } else {
+      payloads.forEach((p) => onAddCustomItem(list.id, p));
+    }
+    setSelectedCatalogIds([]);
+    showActionStatus(
+      true,
+      `${payloads.length} ${
+        payloads.length === 1 ? 'material acrescentado' : 'materiais acrescentados'
+      } na lista ${list.levelLabel}.`
+    );
+  };
+
+  const handleAddAllMissingCatalogItems = () => {
+    const missing = MASTER_CATALOG.filter(
+      (c) => !existingNamesSet.has(c.name.trim().toLowerCase())
+    );
+    if (missing.length === 0) {
+      showActionStatus(true, `Todos os itens do catálogo já estão na lista ${list.levelLabel}.`);
+      return;
+    }
+    const payloads = missing.map((item) => ({
+      name: item.name,
+      category: item.category,
+      unitLabel: item.unitLabel,
+      brand: item.defaultBrand,
+      quantityPerChild: Math.max(1, item.presets[list.levelKey] || 1),
+      unitPrice: item.defaultPrice,
+    }));
+    if (onAddMultipleItems) {
+      onAddMultipleItems(list.id, payloads);
+    } else {
+      payloads.forEach((p) => onAddCustomItem(list.id, p));
+    }
+    setSelectedCatalogIds([]);
+    showActionStatus(
+      true,
+      `${payloads.length} materiais do catálogo adicionados na lista ${list.levelLabel}.`
+    );
   };
 
   const handleSendOrderClick = async () => {
@@ -221,12 +344,20 @@ export function StationeryTable({
 
   const isCurrentListSent = useMemo(
     () =>
-      orders.some(
-        (o) =>
+      orders.some((o) => {
+        const normalizedTarget = list.levelLabel.trim().toLowerCase();
+        if (
           o.levelKey === list.levelKey &&
-          o.levelLabel.trim().toLowerCase() ===
-            list.levelLabel.trim().toLowerCase()
-      ),
+          o.levelLabel.trim().toLowerCase() === normalizedTarget
+        ) {
+          return true;
+        }
+        return extractOrderLevelEntries(o).some(
+          (lvl) =>
+            lvl.levelKey === list.levelKey &&
+            lvl.levelLabel.trim().toLowerCase() === normalizedTarget
+        );
+      }),
     [orders, list.levelKey, list.levelLabel]
   );
 
@@ -320,6 +451,18 @@ export function StationeryTable({
             )}
             <button
               type="button"
+              onClick={() => setShowCatalogPicker((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                showCatalogPicker
+                  ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+              <span>Catálogo completo ({MASTER_CATALOG.length})</span>
+            </button>
+            <button
+              type="button"
               onClick={() => onLoadLevelSuggestions(list.id)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
             >
@@ -371,10 +514,11 @@ export function StationeryTable({
         )}
 
         <form
+          noValidate
           onSubmit={handleAddItemSubmit}
           className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end"
         >
-          <div className="lg:col-span-4">
+          <div className="relative lg:col-span-4">
             <label
               htmlFor="add-item-name"
               className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
@@ -385,13 +529,39 @@ export function StationeryTable({
               ref={nameInputRef}
               id="add-item-name"
               type="text"
-              required
+              autoComplete="off"
               list="item-suggestions"
               value={newName}
+              onFocus={() => setShowNameDropdown(true)}
+              onBlur={() => {
+                window.setTimeout(() => setShowNameDropdown(false), 160);
+              }}
               onChange={(e) => handleNameChange(e.target.value)}
               placeholder="Ex: Caderno 10 Matérias, Lápis Preto..."
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
             />
+            {showNameDropdown && newName.trim().length > 0 && nameSuggestions.length > 0 && (
+              <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800">
+                {nameSuggestions.map((match) => (
+                  <button
+                    key={match.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyCatalogSuggestion(match);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-blue-50 dark:hover:bg-blue-950/50"
+                  >
+                    <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {match.name}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                      {match.defaultBrand} · {formatBRL(match.defaultPrice)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="lg:col-span-2">
@@ -412,25 +582,47 @@ export function StationeryTable({
             />
           </div>
 
-          <div className="lg:col-span-2">
-            <label
-              htmlFor="add-item-category"
-              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-            >
-              Categoria
-            </label>
-            <select
-              id="add-item-category"
-              value={newCategory}
-              onChange={(e) => setNewCategory(e.target.value as CategoryId)}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-            >
-              {CATEGORY_ORDER.map((cat) => (
-                <option key={cat} value={cat}>
-                  {CATEGORY_LABELS[cat]}
-                </option>
-              ))}
-            </select>
+          <div className="lg:col-span-2 grid grid-cols-3 gap-2">
+            <div className="col-span-2">
+              <label
+                htmlFor="add-item-category"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Categoria
+              </label>
+              <select
+                id="add-item-category"
+                value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value as CategoryId)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              >
+                {CATEGORY_ORDER.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {CATEGORY_LABELS[cat]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="add-item-unit"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                Unid.
+              </label>
+              <select
+                id="add-item-unit"
+                value={UNIT_OPTIONS.includes(newUnit) ? newUnit : 'un'}
+                onChange={(e) => setNewUnit(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-1.5 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              >
+                {UNIT_OPTIONS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="lg:col-span-2">
@@ -498,6 +690,137 @@ export function StationeryTable({
             </button>
           </div>
         </form>
+
+        {/* Expandable Full Catalog Picker so users can select and add all materials quickly */}
+        {showCatalogPicker && (
+          <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-slate-50/80 dark:bg-slate-950/60 p-4 space-y-3">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Catálogo Completo de Materiais ({MASTER_CATALOG.length} itens)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Marque vários itens e clique em Adicionar selecionados, ou clique no + de cada material para colocar na lista {list.levelLabel}.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {selectedCatalogIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleAddSelectedCatalogItems}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                  >
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Adicionar selecionados ({selectedCatalogIds.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleAddAllMissingCatalogItems}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Adicionar todos faltantes</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCatalogPicker(false)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Fechar
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Buscar material no catálogo completo..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <select
+                value={catalogCategory}
+                onChange={(e) =>
+                  setCatalogCategory(e.target.value as CategoryId | 'all')
+                }
+                aria-label="Filtrar catálogo por categoria"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-blue-600 focus:outline-none"
+              >
+                <option value="all">Todas as categorias ({MASTER_CATALOG.length})</option>
+                {CATEGORY_ORDER.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {CATEGORY_LABELS[cat]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 pr-1">
+              {filteredCatalog.map((item) => {
+                const alreadyInList = existingNamesSet.has(item.name.trim().toLowerCase());
+                const checked = selectedCatalogIds.includes(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                      alreadyInList
+                        ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20'
+                        : checked
+                        ? 'border-blue-400 bg-blue-50/60 dark:bg-blue-950/40'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedCatalogIds((prev) =>
+                          prev.includes(item.id)
+                            ? prev.filter((id) => id !== item.id)
+                            : [...prev, item.id]
+                        )
+                      }
+                      className="flex min-w-0 flex-1 items-start gap-2 text-left"
+                    >
+                      <span className="mt-0.5 text-blue-700 dark:text-blue-400 shrink-0">
+                        {checked ? (
+                          <CheckSquare className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Square className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                        )}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                          {item.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {item.defaultBrand} · {formatBRL(item.defaultPrice)} / {item.unitLabel}
+                          {alreadyInList ? ' · Na lista' : ''}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddSingleFromCatalog(item)}
+                      title={`Acrescentar ${item.name}`}
+                      aria-label={`Acrescentar ${item.name}`}
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-blue-700 text-white hover:bg-blue-800"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Added Items Table (only shown when items exist, or clean empty prompt) */}

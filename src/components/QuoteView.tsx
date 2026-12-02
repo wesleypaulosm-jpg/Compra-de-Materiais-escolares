@@ -11,6 +11,7 @@ import {
 import { compareItemNamesAlpha } from '../data/catalog';
 import { GradeList, OrderStatus, SpreadsheetOrder } from '../types/stationery';
 import { formatBRL, formatNumber } from '../utils/calculations';
+import { extractOrderLevelEntries } from '../utils/orderAggregation';
 
 interface QuoteViewProps {
   orders: SpreadsheetOrder[];
@@ -34,36 +35,6 @@ const STATUS_LABELS: Record<OrderStatus, string> = {
   pago: 'Pago',
   entregue: 'Entregue',
 };
-
-function parseOrderSummaryItems(summary: string): {
-  quantity: number;
-  unitLabel: string;
-  name: string;
-  brand: string;
-}[] {
-  if (!summary || !summary.trim()) return [];
-  return summary
-    .split(';')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => {
-      const match = part.match(/^(\d+)\s+(\S+)\s+(.+?)(?:\s+\(([^()]+)\))?$/);
-      if (match) {
-        return {
-          quantity: Math.max(1, parseInt(match[1], 10) || 1),
-          unitLabel: match[2].trim(),
-          name: match[3].trim(),
-          brand: (match[4] || '').trim(),
-        };
-      }
-      return {
-        quantity: 1,
-        unitLabel: 'un',
-        name: part,
-        brand: '',
-      };
-    });
-}
 
 export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
   const [deselectedOrderIds, setDeselectedOrderIds] = useState<string[]>([]);
@@ -154,17 +125,21 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
     };
 
     for (const order of selectedOrders) {
-      const parsed = parseOrderSummaryItems(order.itemsSummary);
-      const sourceLabel = `${order.ownerName} (${order.levelLabel})`;
-      for (const item of parsed) {
-        addEntry(
-          item.name,
-          item.brand,
-          item.unitLabel,
-          item.quantity,
-          sourceLabel,
-          null
-        );
+      const entries = extractOrderLevelEntries(order);
+      for (const entry of entries) {
+        const sourceLabel = `${order.ownerName} (${entry.levelLabel})`;
+        for (const item of entry.items) {
+          const refUnit =
+            item.unitPrice > 0 ? item.unitPrice * multiplier : null;
+          addEntry(
+            item.name,
+            item.brand,
+            item.unitLabel,
+            item.totalQuantity,
+            sourceLabel,
+            refUnit
+          );
+        }
       }
     }
 
@@ -422,6 +397,14 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
             <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
               {orders.map((order) => {
                 const checked = validSelectedOrderIds.includes(order.id);
+                const levelEntries = extractOrderLevelEntries(order);
+                const levelsDisplay =
+                  levelEntries.map((e) => e.levelLabel).join(' + ') ||
+                  order.levelLabel;
+                const totalItemsCount = levelEntries.reduce(
+                  (acc, e) => acc + e.items.length,
+                  0
+                );
                 return (
                   <label
                     key={order.id}
@@ -448,11 +431,12 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {order.ownerName} · {order.levelLabel}
+                          {order.ownerName} · {levelsDisplay}
                         </span>
                         <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                           {order.peopleCount}{' '}
                           {order.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                          {totalItemsCount} {totalItemsCount === 1 ? 'item' : 'itens'} ·{' '}
                           {formatNumber(order.unitsCount)} un ·{' '}
                           {STATUS_LABELS[order.status]}
                         </span>

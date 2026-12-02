@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteDoc,
   doc,
@@ -51,7 +51,8 @@ import {
 import {
   aggregateOrdersByGradeLevel,
   aggregateOrdersByUser,
-  parseOrderItemsSummary,
+  AggregatedUserOrders,
+  extractOrderLevelEntries,
 } from '../utils/orderAggregation';
 
 interface DatabaseSpreadsheetViewProps {
@@ -207,36 +208,48 @@ export function DatabaseSpreadsheetView({
     return orders.filter((order) => {
       if (statusFilter !== 'all' && order.status !== statusFilter) return false;
       if (q) {
+        const levelEntries = extractOrderLevelEntries(order);
         const match =
           order.ownerName.toLowerCase().includes(q) ||
           order.ownerEmail.toLowerCase().includes(q) ||
           order.levelLabel.toLowerCase().includes(q) ||
-          order.notes.toLowerCase().includes(q);
+          order.notes.toLowerCase().includes(q) ||
+          levelEntries.some((lvl) => lvl.levelLabel.toLowerCase().includes(q));
         if (!match) return false;
       }
       return true;
     });
   }, [orders, search, statusFilter]);
 
+  const aggregatedByUser = useMemo(
+    () => (isAnyAdmin ? aggregateOrdersByUser(orders) : []),
+    [isAnyAdmin, orders]
+  );
+
+  const spreadsheetUserRows = useMemo(
+    () => aggregateOrdersByUser(filteredOrders),
+    [filteredOrders]
+  );
+
   const totals = useMemo(() => {
-    return filteredOrders.reduce(
-      (acc, o) => {
-        acc.people += o.peopleCount;
-        acc.units += o.unitsCount;
-        acc.final += o.finalTotalPrice;
+    return spreadsheetUserRows.reduce(
+      (acc, u) => {
+        acc.people += u.totalPeople;
+        acc.units += u.totalUnits;
+        acc.final += u.totalFinalPrice;
         return acc;
       },
       { people: 0, units: 0, final: 0 }
     );
-  }, [filteredOrders]);
+  }, [spreadsheetUserRows]);
 
   const aggregatedByLevel = useMemo(
     () => (isAnyAdmin ? aggregateOrdersByGradeLevel(orders) : []),
     [isAnyAdmin, orders]
   );
 
-  const aggregatedByUser = useMemo(
-    () => (isAnyAdmin ? aggregateOrdersByUser(orders) : []),
+  const regularUserSummary = useMemo(
+    () => (!isAnyAdmin && orders.length > 0 ? aggregateOrdersByUser(orders)[0] ?? null : null),
     [isAnyAdmin, orders]
   );
 
@@ -250,7 +263,8 @@ export function DatabaseSpreadsheetView({
 
   const [expandedLevelKey, setExpandedLevelKey] = useState<string | null>(null);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
-  const [expandedUserOrderId, setExpandedUserOrderId] = useState<string | null>(null);
+  const [expandedSpreadsheetUserId, setExpandedSpreadsheetUserId] = useState<string | null>(null);
+  const [expandedUserLevelKey, setExpandedUserLevelKey] = useState<string | null>(null);
 
   const selectedUserSummary = useMemo(
     () =>
@@ -325,56 +339,68 @@ export function DatabaseSpreadsheetView({
     }
   };
 
-  const handleUpdateOrderCell = async (
-    order: SpreadsheetOrder,
+  const handleUpdateUserRowCell = async (
+    userRow: AggregatedUserOrders,
     patch: Partial<SpreadsheetOrder>
   ) => {
     try {
-      const nextPayload: Record<string, unknown> = {
-        updatedAt: serverTimestamp(),
-      };
-      if (patch.ownerName !== undefined && isPleno) {
-        nextPayload.ownerName = patch.ownerName.trim().slice(0, 100) || 'Participante';
-      }
-      if (patch.levelKey !== undefined) {
-        nextPayload.levelKey = patch.levelKey;
-      }
-      if (patch.levelLabel !== undefined) {
-        nextPayload.levelLabel = patch.levelLabel.trim().slice(0, 120) || 'Lista';
-      }
-      if (patch.peopleCount !== undefined) {
-        const rawPeople = Number.isFinite(patch.peopleCount) ? patch.peopleCount : 1;
-        const people = Math.max(1, Math.min(999, Math.round(rawPeople)));
-        nextPayload.peopleCount = people;
-        nextPayload.finalTotalPrice = Number(
-          Math.max(0, Math.min(100000000, order.unitListPrice * people)).toFixed(2)
-        );
-      }
-      if (patch.unitListPrice !== undefined) {
-        const rawUnit = Number.isFinite(patch.unitListPrice) ? patch.unitListPrice : 0;
-        const unit = Number(Math.max(0, Math.min(1000000, rawUnit)).toFixed(2));
-        nextPayload.unitListPrice = unit;
-        nextPayload.finalTotalPrice = Number(
-          Math.max(0, Math.min(100000000, unit * order.peopleCount)).toFixed(2)
-        );
-      }
-      if (patch.status !== undefined && isAnyAdmin) {
-        nextPayload.status = patch.status;
-      }
-      if (patch.notes !== undefined) {
-        nextPayload.notes = patch.notes.slice(0, 500);
-      }
+      for (const order of userRow.orders) {
+        const nextPayload: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+        if (patch.ownerName !== undefined && isPleno) {
+          nextPayload.ownerName =
+            patch.ownerName.trim().slice(0, 100) || 'Participante';
+        }
+        if (patch.levelKey !== undefined) {
+          nextPayload.levelKey = patch.levelKey;
+        }
+        if (patch.levelLabel !== undefined) {
+          nextPayload.levelLabel =
+            patch.levelLabel.trim().slice(0, 120) || 'Lista';
+        }
+        if (patch.peopleCount !== undefined && userRow.orders.length === 1) {
+          const rawPeople = Number.isFinite(patch.peopleCount)
+            ? patch.peopleCount
+            : 1;
+          const people = Math.max(1, Math.min(10000, Math.round(rawPeople)));
+          nextPayload.peopleCount = people;
+          nextPayload.finalTotalPrice = Number(
+            Math.max(0, Math.min(100000000, order.unitListPrice * people)).toFixed(
+              2
+            )
+          );
+        }
+        if (patch.unitListPrice !== undefined && userRow.orders.length === 1) {
+          const rawUnit = Number.isFinite(patch.unitListPrice)
+            ? patch.unitListPrice
+            : 0;
+          const unit = Number(Math.max(0, Math.min(10000000, rawUnit)).toFixed(2));
+          nextPayload.unitListPrice = unit;
+          nextPayload.finalTotalPrice = Number(
+            Math.max(0, Math.min(100000000, unit * order.peopleCount)).toFixed(2)
+          );
+        }
+        if (patch.status !== undefined && isAnyAdmin) {
+          nextPayload.status = patch.status;
+        }
+        if (patch.notes !== undefined) {
+          nextPayload.notes = patch.notes.slice(0, 500);
+        }
 
-      await updateDoc(doc(db, 'orders', order.id), nextPayload);
+        await updateDoc(doc(db, 'orders', order.id), nextPayload);
+      }
     } catch (err) {
       console.error('Erro ao atualizar linha da planilha:', err);
       showTempError(formatFirestoreActionError(err));
     }
   };
 
-  const handleDeleteOrder = async (orderId: string) => {
+  const handleDeleteUserOrders = async (userOrders: SpreadsheetOrder[]) => {
     try {
-      await deleteDoc(doc(db, 'orders', orderId));
+      for (const ord of userOrders) {
+        await deleteDoc(doc(db, 'orders', ord.id));
+      }
       showTempFeedback('Registro removido da planilha.');
     } catch (err) {
       console.error('Erro ao excluir pedido:', err);
@@ -556,27 +582,35 @@ export function DatabaseSpreadsheetView({
       'Turma / Lista',
       'Pessoas',
       'Qtd Unidades',
-      'Unit. Lista (R$)',
+      'Media Unit. (R$)',
       'Desconto (%)',
       'Valor Final (R$)',
       'Status',
       'Observacoes',
     ];
     const escape = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
-    const rows = filteredOrders.map((o, idx) => [
-      idx + 1,
-      escape(o.ownerName),
-      escape(o.ownerEmail),
-      escape(GRADE_LEVEL_META[o.levelKey]?.shortName || o.levelKey),
-      escape(o.levelLabel),
-      o.peopleCount,
-      o.unitsCount,
-      o.unitListPrice.toFixed(2).replace('.', ','),
-      o.discountPercent.toFixed(1).replace('.', ','),
-      o.finalTotalPrice.toFixed(2).replace('.', ','),
-      escape(STATUS_LABELS[o.status]),
-      escape(o.notes),
-    ]);
+    const rows = spreadsheetUserRows.map((u, idx) => {
+      const levelsLabel = u.levelGroups.map((lg) => lg.levelLabel).join(' + ');
+      const metaLabel =
+        u.levelGroups.length === 1
+          ? u.levelGroups[0].levelMetaName
+          : `${u.levelGroups.length} níveis`;
+      const avgUnit = u.totalPeople > 0 ? u.totalFinalPrice / u.totalPeople : 0;
+      return [
+        idx + 1,
+        escape(u.ownerName),
+        escape(u.ownerEmail),
+        escape(metaLabel),
+        escape(levelsLabel),
+        u.totalPeople,
+        u.totalUnits,
+        avgUnit.toFixed(2).replace('.', ','),
+        u.primaryOrder.discountPercent.toFixed(1).replace('.', ','),
+        u.totalFinalPrice.toFixed(2).replace('.', ','),
+        escape(STATUS_LABELS[u.primaryOrder.status]),
+        escape(u.primaryOrder.notes),
+      ];
+    });
     const csv = [headers.map(escape).join(';'), ...rows.map((r) => r.join(';'))].join('\n');
     const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -688,7 +722,7 @@ export function DatabaseSpreadsheetView({
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <span>Planilha de Pedidos ({orders.length})</span>
+            <span>Planilha de Pedidos ({aggregatedByUser.length})</span>
           </button>
           <button
             type="button"
@@ -863,118 +897,53 @@ export function DatabaseSpreadsheetView({
                                   {formatBRL(lvlGroup.totalFinalPrice)}
                                 </div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  {lvlGroup.ordersCount}{' '}
-                                  {lvlGroup.ordersCount === 1 ? 'pedido' : 'pedidos'}
+                                  Unit.: {formatBRL(lvlGroup.unitListPrice)}
+                                  {lvlGroup.discountPercent > 0
+                                    ? ` (-${lvlGroup.discountPercent}%)`
+                                    : ''}
                                 </div>
                               </div>
                             </div>
 
-                            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                              {lvlGroup.orders.map((ord) => {
-                                const parsedItems = parseOrderItemsSummary(
-                                  ord.itemsSummary
-                                );
-                                return (
-                                  <div key={ord.id} className="p-4 space-y-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                                          {ord.peopleCount}{' '}
-                                          {ord.peopleCount === 1 ? 'pessoa' : 'pessoas'}
-                                        </span>
-                                        <span aria-hidden="true" className="text-slate-300">
-                                          ·
-                                        </span>
-                                        <span className="font-mono text-slate-600 dark:text-slate-400">
-                                          Unit: {formatBRL(ord.unitListPrice)}
-                                        </span>
-                                        {ord.discountPercent > 0 && (
-                                          <>
-                                            <span aria-hidden="true" className="text-slate-300">
-                                              ·
-                                            </span>
-                                            <span className="font-mono text-emerald-700 dark:text-emerald-400">
-                                              -{ord.discountPercent}%
-                                            </span>
-                                          </>
-                                        )}
-                                      </div>
-
-                                      <div className="flex items-center gap-2">
-                                        <select
-                                          value={ord.status}
-                                          onChange={(e) =>
-                                            handleUpdateOrderCell(ord, {
-                                              status: e.target.value as OrderStatus,
-                                            })
-                                          }
-                                          aria-label={`Status do pedido de ${selectedUserSummary.ownerName} em ${lvlGroup.levelLabel}`}
-                                          className={`rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-xs font-semibold focus:border-blue-600 focus:outline-none ${
-                                            STATUS_TEXT_CLASS[ord.status]
-                                          }`}
-                                        >
-                                          {(Object.keys(STATUS_LABELS) as OrderStatus[]).map(
-                                            (st) => (
-                                              <option
-                                                key={st}
-                                                value={st}
-                                                className="bg-white dark:bg-slate-900"
-                                              >
-                                                {STATUS_LABELS[st]}
-                                              </option>
-                                            )
-                                          )}
-                                        </select>
-
-                                        {isPleno && (
-                                          <button
-                                            type="button"
-                                            onClick={() => handleDeleteOrder(ord.id)}
-                                            title="Excluir este pedido"
-                                            aria-label={`Excluir pedido de ${lvlGroup.levelLabel}`}
-                                            className="rounded p-1 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
-                                          >
-                                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-
-                                    {parsedItems.length === 0 ? (
-                                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                                        Sem itens detalhados neste pedido.
-                                      </p>
-                                    ) : (
-                                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
-                                        <table className="w-full border-collapse text-left text-xs">
-                                          <thead>
-                                            <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                              <th className="py-1.5 pl-3 pr-2">Material</th>
-                                              <th className="py-1.5 px-2">Marca</th>
-                                              <th className="py-1.5 pl-2 pr-3 text-right">Qtd.</th>
-                                            </tr>
-                                          </thead>
-                                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                                            {parsedItems.map((it, itemIdx) => (
-                                              <tr key={`${ord.id}-it-${itemIdx}`}>
-                                                <td className="py-1.5 pl-3 pr-2 font-medium text-slate-900 dark:text-slate-100">
-                                                  {it.name}
-                                                </td>
-                                                <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
-                                                  {it.brand || '—'}
-                                                </td>
-                                                <td className="py-1.5 pl-2 pr-3 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                                                  {formatNumber(it.quantity)} {it.unitLabel}
-                                                </td>
-                                              </tr>
-                                            ))}
-                                          </tbody>
-                                        </table>
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
+                            <div className="p-4 space-y-3">
+                              {lvlGroup.items.length === 0 ? (
+                                <p className="text-xs text-slate-500 dark:text-slate-400">
+                                  Sem itens detalhados neste nível.
+                                </p>
+                              ) : (
+                                <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                                  <table className="w-full border-collapse text-left text-xs">
+                                    <thead>
+                                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                        <th className="py-1.5 pl-3 pr-2">Material</th>
+                                        <th className="py-1.5 px-2">Marca</th>
+                                        <th className="py-1.5 px-2 text-right">Qtd./Criança</th>
+                                        <th className="py-1.5 pl-2 pr-3 text-right">Qtd. Total</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                      {lvlGroup.items.map((it) => (
+                                        <tr key={it.key}>
+                                          <td className="py-1.5 pl-3 pr-2 font-medium text-slate-900 dark:text-slate-100">
+                                            {it.name}
+                                          </td>
+                                          <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
+                                            {it.brand !== 'Sem marca' ? it.brand : '—'}
+                                          </td>
+                                          <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                            {it.quantityPerChild !== undefined
+                                              ? `${formatNumber(it.quantityPerChild)} ${it.unitLabel}`
+                                              : '—'}
+                                          </td>
+                                          <td className="py-1.5 pl-2 pr-3 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                                            {formatNumber(it.totalQuantity)} {it.unitLabel}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
                             </div>
                           </div>
                         ))}
@@ -986,8 +955,8 @@ export function DatabaseSpreadsheetView({
             </section>
           )}
 
-          {/* Regular User View: Own Orders Separated by Level (Clickable) */}
-          {!isAnyAdmin && orders.length > 0 && (
+          {/* Regular User View: Own Unified Order Separated Discriminately by Level */}
+          {!isAnyAdmin && regularUserSummary && (
             <section
               aria-label="Meus pedidos por nível escolar"
               className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden"
@@ -995,74 +964,75 @@ export function DatabaseSpreadsheetView({
               <div className="flex flex-col gap-1 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Resumo dos Meus Pedidos Enviados (clique para ver os itens)
+                    Meu Pedido Único — Níveis Separados (clique para ver os materiais)
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-400">
-                    Estes pedidos já foram enviados ao administrador.
+                    Todos os seus níveis são enviados em um único pedido consolidado para o administrador.
                   </p>
                 </div>
                 <span className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                  {orders.length} {orders.length === 1 ? 'nível enviado' : 'níveis enviados'}
+                  {regularUserSummary.levelsCount}{' '}
+                  {regularUserSummary.levelsCount === 1 ? 'nível enviado' : 'níveis enviados'} ·{' '}
+                  {formatBRL(regularUserSummary.totalFinalPrice)}
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3">
-                {orders.map((ord) => {
-                  const isExpanded = expandedUserOrderId === ord.id;
-                  const parsed = parseOrderItemsSummary(ord.itemsSummary);
+                {regularUserSummary.levelGroups.map((lvl) => {
+                  const isExpanded = expandedUserLevelKey === lvl.groupKey;
                   return (
                     <div
-                      key={ord.id}
+                      key={lvl.groupKey}
                       className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2"
                     >
                       <button
                         type="button"
                         onClick={() =>
-                          setExpandedUserOrderId(isExpanded ? null : ord.id)
+                          setExpandedUserLevelKey(isExpanded ? null : lvl.groupKey)
                         }
                         className="w-full text-left space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                            {ord.levelLabel}
+                            {lvl.levelLabel}
                           </span>
                           <span
                             className={`text-[11px] font-semibold ${
-                              STATUS_TEXT_CLASS[ord.status]
+                              STATUS_TEXT_CLASS[regularUserSummary.primaryOrder.status]
                             }`}
                           >
-                            {STATUS_LABELS[ord.status]}
+                            {STATUS_LABELS[regularUserSummary.primaryOrder.status]}
                           </span>
                         </div>
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-mono text-slate-600 dark:text-slate-400">
-                            {ord.peopleCount}{' '}
-                            {ord.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
-                            {formatNumber(ord.unitsCount)} un
+                            {lvl.peopleCount}{' '}
+                            {lvl.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                            {formatNumber(lvl.unitsCount)} un
                           </span>
                           <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
-                            {formatBRL(ord.finalTotalPrice)}
+                            {formatBRL(lvl.totalFinalPrice)}
                           </span>
                         </div>
                         <div className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
                           {isExpanded
-                            ? 'Ocultar itens do pedido'
-                            : `Ver itens enviados (${parsed.length})`}
+                            ? 'Ocultar itens do nível'
+                            : `Ver itens enviados (${lvl.items.length})`}
                         </div>
                       </button>
 
-                      {isExpanded && parsed.length > 0 && (
+                      {isExpanded && lvl.items.length > 0 && (
                         <div className="border-t border-slate-200 dark:border-slate-800 pt-2 space-y-1">
-                          {parsed.map((it, idx) => (
+                          {lvl.items.map((it) => (
                             <div
-                              key={`${ord.id}-u-${idx}`}
+                              key={it.key}
                               className="flex items-center justify-between gap-2 text-[11px]"
                             >
                               <span className="truncate text-slate-700 dark:text-slate-300">
                                 {it.name}
-                                {it.brand ? ` (${it.brand})` : ''}
+                                {it.brand !== 'Sem marca' ? ` (${it.brand})` : ''}
                               </span>
                               <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 shrink-0">
-                                {it.quantity} {it.unitLabel}
+                                {formatNumber(it.totalQuantity)} {it.unitLabel}
                               </span>
                             </div>
                           ))}
@@ -1245,36 +1215,36 @@ export function DatabaseSpreadsheetView({
             </button>
           </div>
 
-          {/* Spreadsheet Grid */}
+          {/* Spreadsheet Grid — 1 unique row per user, click to expand discriminated levels */}
           <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-            {filteredOrders.length === 0 ? (
+            {spreadsheetUserRows.length === 0 ? (
               <div className="px-6 py-12 text-center">
                 <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
                   Nenhum registro encontrado na planilha.
                 </p>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Clique em &quot;Enviar Lista Atual para Planilha&quot; para gravar sua lista no banco de dados.
+                  Clique em &quot;Enviar Lista Atual&quot; para gravar sua lista no banco de dados.
                 </p>
               </div>
             ) : (
-              <div className="spreadsheet-scroll overflow-x-auto overflow-y-auto max-h-[70vh]">
+              <div className="spreadsheet-scroll overflow-x-auto overflow-y-auto max-h-[75vh]">
                 <table className="w-full min-w-[1780px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-100/95 dark:bg-slate-800/95 font-semibold text-slate-600 dark:text-slate-300">
-                      <th className="w-12 min-w-[48px] border-r border-slate-200 dark:border-slate-700 py-3 text-center font-mono">
+                      <th className="w-16 min-w-[64px] border-r border-slate-200 dark:border-slate-700 py-3 text-center font-mono">
                         #
                       </th>
-                      <th className="min-w-[210px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
-                        Responsável
+                      <th className="min-w-[220px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
+                        Responsável (clique p/ abrir)
                       </th>
-                      <th className="min-w-[250px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
+                      <th className="min-w-[240px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         E-mail
                       </th>
-                      <th className="min-w-[180px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
-                        Nível
+                      <th className="min-w-[170px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
+                        Níveis
                       </th>
-                      <th className="min-w-[175px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
-                        Turma / Lista
+                      <th className="min-w-[210px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
+                        Turmas / Listas
                       </th>
                       <th className="min-w-[100px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Pessoas
@@ -1283,7 +1253,7 @@ export function DatabaseSpreadsheetView({
                         Unidades
                       </th>
                       <th className="min-w-[125px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
-                        Unit. Lista
+                        Unit. Médio
                       </th>
                       <th className="min-w-[85px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3 text-right">
                         Desc.
@@ -1294,254 +1264,428 @@ export function DatabaseSpreadsheetView({
                       <th className="min-w-[155px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Status
                       </th>
-                      <th className="min-w-[260px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
+                      <th className="min-w-[240px] border-r border-slate-200 dark:border-slate-700 px-3.5 py-3">
                         Observações
                       </th>
                       <th className="w-16 min-w-[64px] px-2 py-3 text-center">Ação</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {filteredOrders.map((order, idx) => {
+                    {spreadsheetUserRows.map((userRow, idx) => {
+                      const order = userRow.primaryOrder;
+                      const isSingleDoc = userRow.orders.length === 1;
+                      const isRowExpanded = expandedSpreadsheetUserId === userRow.ownerId;
                       const canEditRow =
                         isAnyAdmin ||
-                        (order.ownerId === currentUser.uid &&
+                        (userRow.ownerId === currentUser.uid &&
                           order.status === 'pendente');
                       const canDeleteRow =
                         isPleno ||
-                        (order.ownerId === currentUser.uid &&
-                          order.status === 'pendente');
+                        (userRow.ownerId === currentUser.uid &&
+                          userRow.orders.every((o) => o.status === 'pendente'));
+                      const avgUnit =
+                        userRow.totalPeople > 0
+                          ? userRow.totalFinalPrice / userRow.totalPeople
+                          : 0;
 
                       return (
-                        <tr
-                          key={order.id}
-                          className="hover:bg-blue-50/30 dark:hover:bg-slate-800/50"
-                        >
-                          <td className="border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 py-2.5 text-center font-mono tabular-nums text-slate-400">
-                            {idx + 1}
-                          </td>
-
-                          {/* Responsável */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {isPleno ? (
-                              <SpreadsheetCellInput
-                                value={order.ownerName}
-                                onCommit={(val) =>
-                                  handleUpdateOrderCell(order, {
-                                    ownerName: val,
-                                  })
-                                }
-                                ariaLabel={`Responsável linha ${idx + 1}`}
-                                className="w-full rounded px-2 py-1.5 bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              />
-                            ) : (
-                              <span className="px-2 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                                {order.ownerName}
-                              </span>
-                            )}
-                          </td>
-
-                          {/* E-mail */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                            {order.ownerEmail}
-                          </td>
-
-                          {/* Nível */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {isAnyAdmin ? (
-                              <select
-                                value={order.levelKey}
-                                onChange={(e) =>
-                                  handleUpdateOrderCell(order, {
-                                    levelKey: e.target.value as GradeLevelKey,
-                                  })
-                                }
-                                aria-label={`Nível escolar linha ${idx + 1}`}
-                                className="w-full rounded bg-transparent px-2 py-1.5 text-slate-800 dark:text-slate-200 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              >
-                                {(Object.keys(GRADE_LEVEL_META) as GradeLevelKey[]).map(
-                                  (k) => (
-                                    <option key={k} value={k} className="bg-white dark:bg-slate-900">
-                                      {GRADE_LEVEL_META[k].shortName}
-                                    </option>
-                                  )
+                        <Fragment key={userRow.ownerId}>
+                          <tr
+                            onClick={() =>
+                              setExpandedSpreadsheetUserId(
+                                isRowExpanded ? null : userRow.ownerId
+                              )
+                            }
+                            className={`cursor-pointer transition-colors ${
+                              isRowExpanded
+                                ? 'bg-blue-50/70 dark:bg-blue-950/40'
+                                : 'hover:bg-blue-50/30 dark:hover:bg-slate-800/50'
+                            }`}
+                          >
+                            <td className="border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 py-2.5 text-center font-mono tabular-nums text-slate-500">
+                              <span className="inline-flex items-center gap-1">
+                                {isRowExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                                 )}
-                              </select>
-                            ) : (
-                              <span className="px-2 text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                                {GRADE_LEVEL_META[order.levelKey]?.shortName ||
-                                  order.levelKey}
+                                <span>{idx + 1}</span>
                               </span>
-                            )}
-                          </td>
+                            </td>
 
-                          {/* Turma / Lista */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {isAnyAdmin ? (
-                              <SpreadsheetCellInput
-                                value={order.levelLabel}
-                                onCommit={(val) =>
-                                  handleUpdateOrderCell(order, {
-                                    levelLabel: val,
-                                  })
-                                }
-                                ariaLabel={`Turma linha ${idx + 1}`}
-                                className="w-full rounded bg-transparent px-2 py-1.5 text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              />
-                            ) : (
-                              <span className="px-2 text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                                {order.levelLabel}
-                              </span>
-                            )}
-                          </td>
-
-                          {/* Pessoas */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums">
-                            {canEditRow ? (
-                              <SpreadsheetCellInput
-                                type="number"
-                                min={1}
-                                max={999}
-                                value={order.peopleCount}
-                                onCommit={(val) => {
-                                  const v = parseInt(val, 10);
-                                  if (!Number.isNaN(v)) {
-                                    handleUpdateOrderCell(order, { peopleCount: v });
+                            {/* Responsável */}
+                            <td
+                              onClick={(e) => e.stopPropagation()}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                {isPleno ? (
+                                  <SpreadsheetCellInput
+                                    value={userRow.ownerName}
+                                    onCommit={(val) =>
+                                      handleUpdateUserRowCell(userRow, {
+                                        ownerName: val,
+                                      })
+                                    }
+                                    ariaLabel={`Responsável linha ${idx + 1}`}
+                                    className="w-full rounded px-2 py-1.5 bg-transparent font-medium text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                  />
+                                ) : (
+                                  <span className="px-2 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                    {userRow.ownerName}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedSpreadsheetUserId(
+                                      isRowExpanded ? null : userRow.ownerId
+                                    )
                                   }
-                                }}
-                                ariaLabel={`Pessoas linha ${idx + 1}`}
-                                className="w-20 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              />
-                            ) : (
-                              <span className="text-slate-900 dark:text-slate-100">
-                                {order.peopleCount}
-                              </span>
-                            )}
-                          </td>
+                                  className="shrink-0 rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60"
+                                >
+                                  {isRowExpanded ? 'Fechar' : 'Abrir'}
+                                </button>
+                              </div>
+                            </td>
 
-                          {/* Unidades */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                            {formatNumber(order.unitsCount)}
-                          </td>
+                            {/* E-mail */}
+                            <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {userRow.ownerEmail}
+                            </td>
 
-                          {/* Unit. Lista */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums">
-                            {canEditRow ? (
-                              <SpreadsheetCellInput
-                                type="number"
-                                step="0.01"
-                                min={0}
-                                value={order.unitListPrice}
-                                onCommit={(val) => {
-                                  const v = parseFloat(val);
-                                  if (!Number.isNaN(v)) {
-                                    handleUpdateOrderCell(order, {
-                                      unitListPrice: v,
-                                    });
-                                  }
-                                }}
-                                ariaLabel={`Preço unitário lista linha ${idx + 1}`}
-                                className="w-24 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              />
-                            ) : (
-                              <span className="text-slate-900 dark:text-slate-100">
-                                {formatBRL(order.unitListPrice)}
-                              </span>
-                            )}
-                          </td>
-
-                          {/* Desconto */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                            {order.discountPercent}%
-                          </td>
-
-                          {/* Valor Final */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                            {formatBRL(order.finalTotalPrice)}
-                          </td>
-
-                          {/* Status */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2">
-                            {isAnyAdmin ? (
-                              <select
-                                value={order.status}
-                                onChange={(e) =>
-                                  handleUpdateOrderCell(order, {
-                                    status: e.target.value as OrderStatus,
-                                  })
+                            {/* Níveis */}
+                            <td
+                              onClick={(e) => {
+                                if (isSingleDoc && isAnyAdmin && userRow.levelsCount === 1) {
+                                  e.stopPropagation();
                                 }
-                                aria-label={`Status linha ${idx + 1}`}
-                                className={`w-full rounded bg-transparent px-2 py-1.5 font-semibold focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600 ${
-                                  STATUS_TEXT_CLASS[order.status]
-                                }`}
+                              }}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2"
+                            >
+                              {isAnyAdmin && isSingleDoc && userRow.levelsCount === 1 ? (
+                                <select
+                                  value={order.levelKey}
+                                  onChange={(e) =>
+                                    handleUpdateUserRowCell(userRow, {
+                                      levelKey: e.target.value as GradeLevelKey,
+                                    })
+                                  }
+                                  aria-label={`Nível escolar linha ${idx + 1}`}
+                                  className="w-full rounded bg-transparent px-2 py-1.5 text-slate-800 dark:text-slate-200 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                >
+                                  {(Object.keys(GRADE_LEVEL_META) as GradeLevelKey[]).map(
+                                    (k) => (
+                                      <option key={k} value={k} className="bg-white dark:bg-slate-900">
+                                        {GRADE_LEVEL_META[k].shortName}
+                                      </option>
+                                    )
+                                  )}
+                                </select>
+                              ) : (
+                                <span className="px-2 font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                                  {userRow.levelsCount > 1
+                                    ? `${userRow.levelsCount} níveis`
+                                    : userRow.levelGroups[0]?.levelMetaName ||
+                                      GRADE_LEVEL_META[order.levelKey]?.shortName ||
+                                      order.levelKey}
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Turmas / Listas */}
+                            <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2">
+                              <div className="flex flex-wrap items-center gap-1">
+                                {userRow.levelGroups.map((lg) => (
+                                  <span
+                                    key={lg.groupKey}
+                                    className="rounded bg-emerald-100/90 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/60 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300 whitespace-nowrap"
+                                  >
+                                    {lg.levelLabel}
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+
+                            {/* Pessoas */}
+                            <td
+                              onClick={(e) => {
+                                if (canEditRow && isSingleDoc && userRow.levelsCount === 1) {
+                                  e.stopPropagation();
+                                }
+                              }}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums"
+                            >
+                              {canEditRow && isSingleDoc && userRow.levelsCount === 1 ? (
+                                <SpreadsheetCellInput
+                                  type="number"
+                                  min={1}
+                                  max={999}
+                                  value={userRow.totalPeople}
+                                  onCommit={(val) => {
+                                    const v = parseInt(val, 10);
+                                    if (!Number.isNaN(v)) {
+                                      handleUpdateUserRowCell(userRow, { peopleCount: v });
+                                    }
+                                  }}
+                                  ariaLabel={`Pessoas linha ${idx + 1}`}
+                                  className="w-20 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                />
+                              ) : (
+                                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                  {formatNumber(userRow.totalPeople)}
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Unidades */}
+                            <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {formatNumber(userRow.totalUnits)}
+                            </td>
+
+                            {/* Unit. Médio */}
+                            <td
+                              onClick={(e) => {
+                                if (canEditRow && isSingleDoc && userRow.levelsCount === 1) {
+                                  e.stopPropagation();
+                                }
+                              }}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2 text-right font-mono tabular-nums"
+                            >
+                              {canEditRow && isSingleDoc && userRow.levelsCount === 1 ? (
+                                <SpreadsheetCellInput
+                                  type="number"
+                                  step="0.01"
+                                  min={0}
+                                  value={order.unitListPrice}
+                                  onCommit={(val) => {
+                                    const v = parseFloat(val);
+                                    if (!Number.isNaN(v)) {
+                                      handleUpdateUserRowCell(userRow, {
+                                        unitListPrice: v,
+                                      });
+                                    }
+                                  }}
+                                  ariaLabel={`Preço unitário lista linha ${idx + 1}`}
+                                  className="w-24 rounded bg-transparent px-2 py-1.5 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                />
+                              ) : (
+                                <span className="text-slate-900 dark:text-slate-100">
+                                  {formatBRL(avgUnit)}
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Desconto */}
+                            <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {order.discountPercent}%
+                            </td>
+
+                            {/* Valor Final */}
+                            <td className="border-r border-slate-200 dark:border-slate-800 px-3.5 py-2 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                              {formatBRL(userRow.totalFinalPrice)}
+                            </td>
+
+                            {/* Status */}
+                            <td
+                              onClick={(e) => e.stopPropagation()}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2.5 py-2"
+                            >
+                              {isAnyAdmin ? (
+                                <select
+                                  value={order.status}
+                                  onChange={(e) =>
+                                    handleUpdateUserRowCell(userRow, {
+                                      status: e.target.value as OrderStatus,
+                                    })
+                                  }
+                                  aria-label={`Status linha ${idx + 1}`}
+                                  className={`w-full rounded bg-transparent px-2 py-1.5 font-semibold focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600 ${
+                                    STATUS_TEXT_CLASS[order.status]
+                                  }`}
+                                >
+                                  {(Object.keys(STATUS_LABELS) as OrderStatus[]).map(
+                                    (st) => (
+                                      <option
+                                        key={st}
+                                        value={st}
+                                        className="bg-white dark:bg-slate-900"
+                                      >
+                                        {STATUS_LABELS[st]}
+                                      </option>
+                                    )
+                                  )}
+                                </select>
+                              ) : (
+                                <span
+                                  className={`px-2 font-semibold whitespace-nowrap ${
+                                    STATUS_TEXT_CLASS[order.status]
+                                  }`}
+                                >
+                                  {STATUS_LABELS[order.status]}
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Observações */}
+                            <td
+                              onClick={(e) => e.stopPropagation()}
+                              className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5"
+                            >
+                              {canEditRow ? (
+                                <SpreadsheetCellInput
+                                  value={order.notes}
+                                  onCommit={(val) =>
+                                    handleUpdateUserRowCell(userRow, {
+                                      notes: val,
+                                    })
+                                  }
+                                  placeholder="Anotação..."
+                                  ariaLabel={`Observações linha ${idx + 1}`}
+                                  className="w-full rounded bg-transparent px-1.5 py-1 text-slate-700 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                />
+                              ) : (
+                                <span className="px-1.5 text-slate-600 dark:text-slate-400">
+                                  {order.notes || '—'}
+                                </span>
+                              )}
+                            </td>
+
+                            {/* Delete */}
+                            <td
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-2 py-1.5 text-center"
+                            >
+                              {canDeleteRow ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteUserOrders(userRow.orders)}
+                                  title="Excluir pedido"
+                                  aria-label={`Excluir pedido de ${userRow.ownerName}`}
+                                  className="rounded p-1 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              ) : (
+                                <span className="text-slate-300 dark:text-slate-700">—</span>
+                              )}
+                            </td>
+                          </tr>
+
+                          {/* Expanded Discriminated Breakdown by Level right inside the Spreadsheet */}
+                          {isRowExpanded && (
+                            <tr key={`${userRow.ownerId}-details`}>
+                              <td
+                                colSpan={13}
+                                className="bg-slate-50/90 dark:bg-slate-950/80 p-4 border-b border-blue-200 dark:border-blue-900/50"
                               >
-                                {(Object.keys(STATUS_LABELS) as OrderStatus[]).map(
-                                  (st) => (
-                                    <option
-                                      key={st}
-                                      value={st}
-                                      className="bg-white dark:bg-slate-900"
+                                <div className="space-y-3 max-w-6xl">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <h4 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                                        Pedido Discriminado de {userRow.ownerName} ({userRow.levelsCount}{' '}
+                                        {userRow.levelsCount === 1 ? 'nível' : 'níveis'})
+                                      </h4>
+                                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        {userRow.ownerEmail} · {formatNumber(userRow.totalPeople)}{' '}
+                                        {userRow.totalPeople === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                                        {formatNumber(userRow.totalUnits)} unidades · Total:{' '}
+                                        <strong className="text-blue-700 dark:text-blue-400">
+                                          {formatBRL(userRow.totalFinalPrice)}
+                                        </strong>
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedSpreadsheetUserId(null)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                                     >
-                                      {STATUS_LABELS[st]}
-                                    </option>
-                                  )
-                                )}
-                              </select>
-                            ) : (
-                              <span
-                                className={`px-2 font-semibold whitespace-nowrap ${
-                                  STATUS_TEXT_CLASS[order.status]
-                                }`}
-                              >
-                                {STATUS_LABELS[order.status]}
-                              </span>
-                            )}
-                          </td>
+                                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Fechar detalhes</span>
+                                    </button>
+                                  </div>
 
-                          {/* Observações */}
-                          <td className="border-r border-slate-200 dark:border-slate-800 px-2 py-1.5">
-                            {canEditRow ? (
-                              <SpreadsheetCellInput
-                                value={order.notes}
-                                onCommit={(val) =>
-                                  handleUpdateOrderCell(order, {
-                                    notes: val,
-                                  })
-                                }
-                                placeholder="Anotação..."
-                                ariaLabel={`Observações linha ${idx + 1}`}
-                                className="w-full rounded bg-transparent px-1.5 py-1 text-slate-700 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                              />
-                            ) : (
-                              <span className="px-1.5 text-slate-600 dark:text-slate-400">
-                                {order.notes || '—'}
-                              </span>
-                            )}
-                          </td>
-
-                          {/* Delete */}
-                          <td className="px-2 py-1.5 text-center">
-                            {canDeleteRow ? (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteOrder(order.id)}
-                                title="Excluir linha"
-                                aria-label={`Excluir linha ${idx + 1}`}
-                                className="rounded p-1 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                            ) : (
-                              <span className="text-slate-300 dark:text-slate-700">—</span>
-                            )}
-                          </td>
-                        </tr>
+                                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                                    {userRow.levelGroups.map((lvlGroup) => (
+                                      <div
+                                        key={lvlGroup.groupKey}
+                                        className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-900 overflow-hidden"
+                                      >
+                                        <div className="flex items-center justify-between gap-2 border-b border-emerald-100 dark:border-emerald-900/50 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5">
+                                          <div>
+                                            <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                                              {lvlGroup.levelLabel}
+                                            </div>
+                                            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                                              {lvlGroup.levelMetaName} ·{' '}
+                                              {formatNumber(lvlGroup.peopleCount)}{' '}
+                                              {lvlGroup.peopleCount === 1 ? 'pessoa' : 'pessoas'} ·{' '}
+                                              {formatNumber(lvlGroup.unitsCount)} unidades
+                                            </div>
+                                          </div>
+                                          <div className="text-right">
+                                            <div className="font-mono text-xs font-bold text-blue-700 dark:text-blue-400">
+                                              {formatBRL(lvlGroup.totalFinalPrice)}
+                                            </div>
+                                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                              Unit.: {formatBRL(lvlGroup.unitListPrice)}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <div className="p-3">
+                                          {lvlGroup.items.length === 0 ? (
+                                            <p className="text-xs text-slate-500">
+                                              Sem materiais discriminados neste nível.
+                                            </p>
+                                          ) : (
+                                            <table className="w-full border-collapse text-left text-[11px]">
+                                              <thead>
+                                                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                                                  <th className="py-1 pr-2">Material</th>
+                                                  <th className="py-1 px-2">Marca</th>
+                                                  <th className="py-1 px-2 text-right">Qtd./Criança</th>
+                                                  <th className="py-1 pl-2 text-right">Qtd. Total</th>
+                                                </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                                {lvlGroup.items.map((it) => (
+                                                  <tr key={it.key}>
+                                                    <td className="py-1 pr-2 font-medium text-slate-900 dark:text-slate-100">
+                                                      {it.name}
+                                                    </td>
+                                                    <td className="py-1 px-2 text-slate-600 dark:text-slate-400">
+                                                      {it.brand !== 'Sem marca' ? it.brand : '—'}
+                                                    </td>
+                                                    <td className="py-1 px-2 text-right font-mono text-slate-600 dark:text-slate-400">
+                                                      {it.quantityPerChild !== undefined
+                                                        ? `${formatNumber(it.quantityPerChild)} ${it.unitLabel}`
+                                                        : '—'}
+                                                    </td>
+                                                    <td className="py-1 pl-2 text-right font-mono font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                                                      {formatNumber(it.totalQuantity)} {it.unitLabel}
+                                                    </td>
+                                                  </tr>
+                                                ))}
+                                              </tbody>
+                                            </table>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>
                   <tfoot>
                     <tr className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 font-semibold text-slate-900 dark:text-slate-100">
                       <td colSpan={5} className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5">
-                        Totais da Planilha ({filteredOrders.length} registros)
+                        Totais da Planilha ({spreadsheetUserRows.length}{' '}
+                        {spreadsheetUserRows.length === 1 ? 'usuário' : 'usuários'})
                       </td>
                       <td className="border-r border-slate-200 dark:border-slate-700 px-3 py-2.5 text-right font-mono tabular-nums">
                         {formatNumber(totals.people)}

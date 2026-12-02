@@ -7,7 +7,10 @@ import {
   formatBRL,
   formatNumber,
 } from '../utils/calculations';
-import { aggregateOrdersByGradeLevel } from '../utils/orderAggregation';
+import {
+  aggregateOrdersByGradeLevel,
+  aggregateOrdersByUser,
+} from '../utils/orderAggregation';
 
 interface ReportViewProps {
   lists: GradeList[];
@@ -23,18 +26,42 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
     [orders]
   );
 
+  const aggregatedOrdersByUser = useMemo(
+    () => aggregateOrdersByUser(orders),
+    [orders]
+  );
+
+  const userLevelOrderRows = useMemo(
+    () =>
+      aggregatedOrdersByUser.flatMap((u) =>
+        u.levelGroups.map((lg) => ({
+          key: `${u.ownerId}__${lg.groupKey}`,
+          ownerName: u.ownerName,
+          ownerEmail: u.ownerEmail,
+          levelKey: lg.levelKey,
+          levelMetaName: lg.levelMetaName,
+          levelLabel: lg.levelLabel,
+          peopleCount: lg.peopleCount,
+          unitsCount: lg.unitsCount,
+          unitListPrice: lg.unitListPrice,
+          finalTotalPrice: lg.totalFinalPrice,
+        }))
+      ),
+    [aggregatedOrdersByUser]
+  );
+
   const ordersGrandTotals = useMemo(
     () =>
-      orders.reduce(
-        (acc, o) => {
-          acc.people += o.peopleCount || 0;
-          acc.units += o.unitsCount || 0;
-          acc.final += o.finalTotalPrice || 0;
+      aggregatedOrdersByUser.reduce(
+        (acc, u) => {
+          acc.people += u.totalPeople;
+          acc.units += u.totalUnits;
+          acc.final += u.totalFinalPrice;
           return acc;
         },
         { people: 0, units: 0, final: 0 }
       ),
-    [orders]
+    [aggregatedOrdersByUser]
   );
 
   const listSummaries = useMemo(
@@ -161,9 +188,9 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
       ].join(';')
     );
 
-    if (orders.length > 0) {
+    if (userLevelOrderRows.length > 0) {
       lines.push('');
-      lines.push('PEDIDOS RECEBIDOS DOS USUARIOS - VALORES INDIVIDUAIS');
+      lines.push('PEDIDOS RECEBIDOS DOS USUARIOS - DISCRIMINADO POR NIVEL');
       lines.push(
         [
           'Responsavel',
@@ -172,21 +199,21 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
           'Pessoas',
           'Unidades Totais',
           'Valor Unitario p/ Pessoa (R$)',
-          'Valor Total do Pedido (R$)',
+          'Valor Total do Nivel (R$)',
         ]
           .map(escape)
           .join(';')
       );
-      for (const o of orders) {
+      for (const row of userLevelOrderRows) {
         lines.push(
           [
-            escape(o.ownerName),
-            escape(GRADE_LEVEL_META[o.levelKey]?.shortName || o.levelKey),
-            escape(o.levelLabel),
-            o.peopleCount,
-            o.unitsCount,
-            o.unitListPrice.toFixed(2).replace('.', ','),
-            o.finalTotalPrice.toFixed(2).replace('.', ','),
+            escape(row.ownerName),
+            escape(row.levelMetaName),
+            escape(row.levelLabel),
+            row.peopleCount,
+            row.unitsCount,
+            row.unitListPrice.toFixed(2).replace('.', ','),
+            row.finalTotalPrice.toFixed(2).replace('.', ','),
           ].join(';')
         );
       }
@@ -477,16 +504,19 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
           </div>
         </div>
 
-        {/* Received Orders by Individual Participant & List */}
-        {orders.length > 0 && (
+        {/* Received Orders by Individual Participant & Discriminated Level */}
+        {userLevelOrderRows.length > 0 && (
           <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                Pedidos individuais recebidos dos usuários ({orders.length})
+                Pedidos individuais recebidos ({aggregatedOrdersByUser.length}{' '}
+                {aggregatedOrdersByUser.length === 1 ? 'participante' : 'participantes'} ·{' '}
+                {userLevelOrderRows.length}{' '}
+                {userLevelOrderRows.length === 1 ? 'nível' : 'níveis'})
               </h4>
             </div>
             <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-              <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[720px] border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/80 font-semibold text-slate-600 dark:text-slate-300">
                     <th className="py-2.5 pl-4 pr-3">Responsável</th>
@@ -494,29 +524,33 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
                     <th className="py-2.5 px-3">Lista / Turma</th>
                     <th className="py-2.5 px-3 text-right">Pessoas</th>
                     <th className="py-2.5 px-3 text-right">Unidades</th>
-                    <th className="py-2.5 pl-3 pr-4 text-right">Valor Indiv. p/ Pessoa</th>
+                    <th className="py-2.5 px-3 text-right">Valor Indiv. p/ Pessoa</th>
+                    <th className="py-2.5 pl-3 pr-4 text-right">Total do Nível</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {orders.map((o) => (
-                    <tr key={o.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                  {userLevelOrderRows.map((row) => (
+                    <tr key={row.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
                       <td className="py-2.5 pl-4 pr-3 font-medium text-slate-900 dark:text-slate-100">
-                        {o.ownerName}
+                        {row.ownerName}
                       </td>
                       <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400">
-                        {GRADE_LEVEL_META[o.levelKey]?.shortName || o.levelKey}
+                        {row.levelMetaName}
                       </td>
                       <td className="py-2.5 px-3 text-slate-800 dark:text-slate-200">
-                        {o.levelLabel}
+                        {row.levelLabel}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        {o.peopleCount}
+                        {row.peopleCount}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        {formatNumber(o.unitsCount)}
+                        {formatNumber(row.unitsCount)}
                       </td>
-                      <td className="py-2.5 pl-3 pr-4 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {formatBRL(o.unitListPrice)}
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {formatBRL(row.unitListPrice)}
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 text-right font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                        {formatBRL(row.finalTotalPrice)}
                       </td>
                     </tr>
                   ))}
@@ -635,7 +669,8 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
                 Agregado em grupo por nível escolar (Pedidos enviados pelos usuários)
               </h4>
               <span className="font-mono text-xs font-semibold tabular-nums text-slate-600 dark:text-slate-300">
-                {orders.length} {orders.length === 1 ? 'pedido' : 'pedidos'} ·{' '}
+                {aggregatedOrdersByUser.length}{' '}
+                {aggregatedOrdersByUser.length === 1 ? 'pedido único' : 'pedidos únicos'} ·{' '}
                 {formatNumber(ordersGrandTotals.people)}{' '}
                 {ordersGrandTotals.people === 1 ? 'pessoa' : 'pessoas'}
               </span>
@@ -682,7 +717,7 @@ export function ReportView({ lists, orders = [], discountPercent }: ReportViewPr
                       Total Geral Recebido
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                      {orders.length}
+                      {aggregatedOrdersByUser.length}
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
                       {formatNumber(ordersGrandTotals.people)}

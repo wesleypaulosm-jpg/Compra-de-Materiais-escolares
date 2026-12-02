@@ -689,10 +689,13 @@ export default function App() {
 
     if (!firebaseUser || !userAccount || !workspaceLoadedRef.current) return;
 
-    const boundedLists = state.lists.slice(0, 12).map((l) => ({
+    const boundedLists = state.lists.slice(0, 25).map((l) => ({
       ...l,
-      levelLabel: l.levelLabel.trim().slice(0, 120) || GRADE_LEVEL_META[l.levelKey]?.shortName || 'Lista Escolar',
-      items: l.items.slice(0, 100),
+      levelLabel:
+        l.levelLabel.trim().slice(0, 120) ||
+        GRADE_LEVEL_META[l.levelKey]?.shortName ||
+        'Lista Escolar',
+      items: l.items.slice(0, 500),
     }));
 
     const payloadState: PersistedState = {
@@ -707,6 +710,9 @@ export default function App() {
     }
 
     pendingLocalSyncRef.current = true;
+    if (!isSharedAdminWorkspace) {
+      userWorkspaceRef.current = payloadState;
+    }
 
     if (syncTimerRef.current) {
       window.clearTimeout(syncTimerRef.current);
@@ -714,6 +720,9 @@ export default function App() {
 
     syncTimerRef.current = window.setTimeout(() => {
       lastSyncedWorkspaceJsonRef.current = payloadJson;
+      if (!isSharedAdminWorkspace) {
+        userWorkspaceRef.current = payloadState;
+      }
       const writePromise = isSharedAdminWorkspace
         ? setDoc(doc(db, 'shared_workspaces', 'coletiva'), {
             id: 'coletiva',
@@ -876,6 +885,29 @@ export default function App() {
       lists: prev.lists.map((list) => {
         if (list.id !== listId) return list;
         const nextItems = [...list.items, newItem].sort((a, b) =>
+          compareItemNamesAlpha(a.name, b.name)
+        );
+        return { ...list, items: nextItems };
+      }),
+    }));
+  };
+
+  const handleAddMultipleItems = (
+    listId: string,
+    items: Omit<StationeryItem, 'id' | 'custom'>[]
+  ) => {
+    if (items.length === 0) return;
+    const baseTs = Date.now();
+    const created: StationeryItem[] = items.map((item, idx) => ({
+      ...item,
+      id: `custom-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      custom: true,
+    }));
+    setState((prev) => ({
+      ...prev,
+      lists: prev.lists.map((list) => {
+        if (list.id !== listId) return list;
+        const nextItems = [...list.items, ...created].sort((a, b) =>
           compareItemNamesAlpha(a.name, b.name)
         );
         return { ...list, items: nextItems };
@@ -1242,6 +1274,7 @@ export default function App() {
               discountPercent={discountPercent}
               onUpdateItem={handleUpdateItem}
               onAddCustomItem={handleAddCustomItem}
+              onAddMultipleItems={handleAddMultipleItems}
               onDeleteItem={handleDeleteItem}
               onLoadLevelSuggestions={handleLoadLevelSuggestions}
               onClearList={handleClearList}

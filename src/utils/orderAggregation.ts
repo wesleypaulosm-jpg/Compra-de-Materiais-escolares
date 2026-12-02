@@ -1,5 +1,10 @@
 import { compareItemNamesAlpha, GRADE_LEVEL_META } from '../data/catalog';
-import { GradeLevelKey, SpreadsheetOrder } from '../types/stationery';
+import {
+  GradeLevelKey,
+  OrderLevelEntry,
+  OrderLevelItem,
+  SpreadsheetOrder,
+} from '../types/stationery';
 
 export interface ParsedSummaryItem {
   quantity: number;
@@ -14,6 +19,8 @@ export interface AggregatedLevelItem {
   brand: string;
   unitLabel: string;
   totalQuantity: number;
+  quantityPerChild?: number;
+  unitPrice?: number;
 }
 
 export interface AggregatedGradeLevel {
@@ -47,6 +54,8 @@ export interface UserLevelOrdersGroup {
   ordersCount: number;
   peopleCount: number;
   unitsCount: number;
+  unitListPrice: number;
+  discountPercent: number;
   totalFinalPrice: number;
   orders: SpreadsheetOrder[];
   items: AggregatedLevelItem[];
@@ -61,6 +70,8 @@ export interface AggregatedUserOrders {
   totalPeople: number;
   totalUnits: number;
   totalFinalPrice: number;
+  orders: SpreadsheetOrder[];
+  primaryOrder: SpreadsheetOrder;
   levelGroups: UserLevelOrdersGroup[];
 }
 
@@ -77,9 +88,19 @@ function levelRank(key: GradeLevelKey): number {
   return idx === -1 ? LEVEL_ORDER.length : idx;
 }
 
+function safeLevelKey(key: GradeLevelKey): GradeLevelKey {
+  return LEVEL_ORDER.includes(key) ? key : 'personalizado';
+}
+
 export function parseOrderItemsSummary(summary: string): ParsedSummaryItem[] {
   if (!summary || !summary.trim()) return [];
-  return summary
+  const cleanedSummary = summary
+    .split('|')
+    .map((chunk) => chunk.replace(/^\s*\[[^\]]+\]\s*/, '').trim())
+    .filter(Boolean)
+    .join('; ');
+
+  return cleanedSummary
     .split(';')
     .map((part) => part.trim())
     .filter(Boolean)
@@ -102,25 +123,99 @@ export function parseOrderItemsSummary(summary: string): ParsedSummaryItem[] {
     });
 }
 
-function buildItemsForOrders(orders: SpreadsheetOrder[]): AggregatedLevelItem[] {
+export function extractOrderLevelEntries(order: SpreadsheetOrder): OrderLevelEntry[] {
+  if (Array.isArray(order.levels) && order.levels.length > 0) {
+    return order.levels.map((lvl) => {
+      const safeKey = safeLevelKey(lvl.levelKey);
+      const cleanLabel =
+        (lvl.levelLabel || '').trim() ||
+        GRADE_LEVEL_META[safeKey]?.shortName ||
+        'Lista Escolar';
+      const items: OrderLevelItem[] = Array.isArray(lvl.items)
+        ? lvl.items
+            .filter((it) => it && typeof it.name === 'string' && it.name.trim())
+            .map((it) => ({
+              name: it.name.trim(),
+              brand: (it.brand || '').trim(),
+              unitLabel: (it.unitLabel || 'un').trim() || 'un',
+              quantityPerChild: Number(it.quantityPerChild) || 0,
+              totalQuantity: Math.max(1, Number(it.totalQuantity) || 1),
+              unitPrice: Number(it.unitPrice) || 0,
+            }))
+        : [];
+      return {
+        levelKey: safeKey,
+        levelLabel: cleanLabel,
+        peopleCount: Math.max(1, Number(lvl.peopleCount) || 1),
+        itemsCount: Number(lvl.itemsCount) || items.length,
+        unitsCount:
+          Number(lvl.unitsCount) ||
+          items.reduce((acc, it) => acc + it.totalQuantity, 0),
+        unitListPrice: Number(lvl.unitListPrice) || 0,
+        discountPercent: Number(lvl.discountPercent) || 0,
+        finalTotalPrice: Number(lvl.finalTotalPrice) || 0,
+        items,
+      };
+    });
+  }
+
+  // Fallback for legacy single-level orders without structured `levels` array
+  const safeKey = safeLevelKey(order.levelKey);
+  const cleanLabel =
+    order.levelLabel?.trim() ||
+    GRADE_LEVEL_META[safeKey]?.shortName ||
+    'Lista Escolar';
+  const people = Math.max(1, order.peopleCount || 1);
+  const parsedItems = parseOrderItemsSummary(order.itemsSummary || '');
+  const items: OrderLevelItem[] = parsedItems.map((p) => ({
+    name: p.name,
+    brand: p.brand,
+    unitLabel: p.unitLabel,
+    quantityPerChild: Math.max(1, Math.round(p.quantity / people)),
+    totalQuantity: p.quantity,
+    unitPrice: 0,
+  }));
+
+  return [
+    {
+      levelKey: safeKey,
+      levelLabel: cleanLabel,
+      peopleCount: people,
+      itemsCount: order.itemsCount || items.length,
+      unitsCount:
+        order.unitsCount || items.reduce((acc, it) => acc + it.totalQuantity, 0),
+      unitListPrice: order.unitListPrice || 0,
+      discountPercent: order.discountPercent || 0,
+      finalTotalPrice: order.finalTotalPrice || 0,
+      items,
+    },
+  ];
+}
+
+function mergeItemsList(itemsList: OrderLevelItem[]): AggregatedLevelItem[] {
   const itemMap = new Map<string, AggregatedLevelItem>();
-  for (const order of orders) {
-    const parsedItems = parseOrderItemsSummary(order.itemsSummary);
-    for (const item of parsedItems) {
-      const cleanBrand = item.brand || 'Sem marca';
-      const itemKey = `${item.name.toLowerCase()}__${cleanBrand.toLowerCase()}__${item.unitLabel.toLowerCase()}`;
-      const existing = itemMap.get(itemKey);
-      if (existing) {
-        existing.totalQuantity += item.quantity;
-      } else {
-        itemMap.set(itemKey, {
-          key: itemKey,
-          name: item.name,
-          brand: cleanBrand,
-          unitLabel: item.unitLabel,
-          totalQuantity: item.quantity,
-        });
+  for (const item of itemsList) {
+    const cleanBrand = item.brand || 'Sem marca';
+    const itemKey = `${item.name.toLowerCase()}__${cleanBrand.toLowerCase()}__${item.unitLabel.toLowerCase()}`;
+    const existing = itemMap.get(itemKey);
+    if (existing) {
+      existing.totalQuantity += item.totalQuantity;
+      if (item.quantityPerChild > 0 && !existing.quantityPerChild) {
+        existing.quantityPerChild = item.quantityPerChild;
       }
+      if (item.unitPrice > 0 && !existing.unitPrice) {
+        existing.unitPrice = item.unitPrice;
+      }
+    } else {
+      itemMap.set(itemKey, {
+        key: itemKey,
+        name: item.name,
+        brand: cleanBrand,
+        unitLabel: item.unitLabel,
+        totalQuantity: item.totalQuantity,
+        quantityPerChild: item.quantityPerChild > 0 ? item.quantityPerChild : undefined,
+        unitPrice: item.unitPrice > 0 ? item.unitPrice : undefined,
+      });
     }
   }
   return Array.from(itemMap.values()).sort((a, b) =>
@@ -136,44 +231,47 @@ export function aggregateOrdersByGradeLevel(
     {
       levelKey: GradeLevelKey;
       levelLabel: string;
+      peopleCount: number;
+      unitsCount: number;
+      totalFinalPrice: number;
+      orderIds: Set<string>;
       orders: SpreadsheetOrder[];
+      rawItems: OrderLevelItem[];
     }
   >();
 
   for (const order of orders) {
-    const safeKey: GradeLevelKey = LEVEL_ORDER.includes(order.levelKey)
-      ? order.levelKey
-      : 'personalizado';
-    const cleanLabel =
-      order.levelLabel?.trim() ||
-      GRADE_LEVEL_META[safeKey]?.shortName ||
-      'Lista Escolar';
-    const groupKey = `${safeKey}__${cleanLabel.toLowerCase()}`;
-    const entry = byGroup.get(groupKey);
-    if (entry) {
-      entry.orders.push(order);
-    } else {
-      byGroup.set(groupKey, {
-        levelKey: safeKey,
-        levelLabel: cleanLabel,
-        orders: [order],
-      });
+    const entries = extractOrderLevelEntries(order);
+    for (const entry of entries) {
+      const groupKey = `${entry.levelKey}__${entry.levelLabel.toLowerCase()}`;
+      let group = byGroup.get(groupKey);
+      if (!group) {
+        group = {
+          levelKey: entry.levelKey,
+          levelLabel: entry.levelLabel,
+          peopleCount: 0,
+          unitsCount: 0,
+          totalFinalPrice: 0,
+          orderIds: new Set<string>(),
+          orders: [],
+          rawItems: [],
+        };
+        byGroup.set(groupKey, group);
+      }
+      group.peopleCount += entry.peopleCount;
+      group.unitsCount += entry.unitsCount;
+      group.totalFinalPrice += entry.finalTotalPrice;
+      if (!group.orderIds.has(order.id)) {
+        group.orderIds.add(order.id);
+        group.orders.push(order);
+      }
+      group.rawItems.push(...entry.items);
     }
   }
 
   const result: AggregatedGradeLevel[] = [];
 
   for (const [groupKey, group] of byGroup.entries()) {
-    let peopleCount = 0;
-    let unitsCount = 0;
-    let totalFinalPrice = 0;
-
-    for (const order of group.orders) {
-      peopleCount += order.peopleCount || 0;
-      unitsCount += order.unitsCount || 0;
-      totalFinalPrice += order.finalTotalPrice || 0;
-    }
-
     const metaName = GRADE_LEVEL_META[group.levelKey]?.shortName || group.levelKey;
     const displayLevelName =
       group.levelLabel.toLowerCase() === metaName.toLowerCase()
@@ -186,12 +284,13 @@ export function aggregateOrdersByGradeLevel(
       levelLabel: group.levelLabel,
       levelName: displayLevelName,
       ordersCount: group.orders.length,
-      peopleCount,
-      unitsCount,
-      totalFinalPrice,
-      averagePerPerson: peopleCount > 0 ? totalFinalPrice / peopleCount : 0,
+      peopleCount: group.peopleCount,
+      unitsCount: group.unitsCount,
+      totalFinalPrice: group.totalFinalPrice,
+      averagePerPerson:
+        group.peopleCount > 0 ? group.totalFinalPrice / group.peopleCount : 0,
       orders: group.orders,
-      items: buildItemsForOrders(group.orders),
+      items: mergeItemsList(group.rawItems),
     });
   }
 
@@ -241,7 +340,15 @@ export function aggregateOrdersByUser(
       {
         levelKey: GradeLevelKey;
         levelLabel: string;
+        peopleCount: number;
+        unitsCount: number;
+        unitListPriceSum: number;
+        unitListPriceEntries: number;
+        discountPercent: number;
+        totalFinalPrice: number;
+        orderIds: Set<string>;
         orders: SpreadsheetOrder[];
+        rawItems: OrderLevelItem[];
       }
     >();
 
@@ -250,53 +357,63 @@ export function aggregateOrdersByUser(
     let totalFinalPrice = 0;
 
     for (const order of userEntry.orders) {
-      totalPeople += order.peopleCount || 0;
-      totalUnits += order.unitsCount || 0;
-      totalFinalPrice += order.finalTotalPrice || 0;
+      const entries = extractOrderLevelEntries(order);
+      for (const entry of entries) {
+        totalPeople += entry.peopleCount;
+        totalUnits += entry.unitsCount;
+        totalFinalPrice += entry.finalTotalPrice;
 
-      const safeKey: GradeLevelKey = LEVEL_ORDER.includes(order.levelKey)
-        ? order.levelKey
-        : 'personalizado';
-      const cleanLabel =
-        order.levelLabel?.trim() ||
-        GRADE_LEVEL_META[safeKey]?.shortName ||
-        'Lista Escolar';
-      const groupKey = `${safeKey}__${cleanLabel.toLowerCase()}`;
-
-      const lvl = levelMap.get(groupKey);
-      if (lvl) {
-        lvl.orders.push(order);
-      } else {
-        levelMap.set(groupKey, {
-          levelKey: safeKey,
-          levelLabel: cleanLabel,
-          orders: [order],
-        });
+        const groupKey = `${entry.levelKey}__${entry.levelLabel.toLowerCase()}`;
+        let lvl = levelMap.get(groupKey);
+        if (!lvl) {
+          lvl = {
+            levelKey: entry.levelKey,
+            levelLabel: entry.levelLabel,
+            peopleCount: 0,
+            unitsCount: 0,
+            unitListPriceSum: 0,
+            unitListPriceEntries: 0,
+            discountPercent: entry.discountPercent,
+            totalFinalPrice: 0,
+            orderIds: new Set<string>(),
+            orders: [],
+            rawItems: [],
+          };
+          levelMap.set(groupKey, lvl);
+        }
+        lvl.peopleCount += entry.peopleCount;
+        lvl.unitsCount += entry.unitsCount;
+        lvl.unitListPriceSum += entry.unitListPrice;
+        lvl.unitListPriceEntries += 1;
+        lvl.discountPercent = entry.discountPercent;
+        lvl.totalFinalPrice += entry.finalTotalPrice;
+        if (!lvl.orderIds.has(order.id)) {
+          lvl.orderIds.add(order.id);
+          lvl.orders.push(order);
+        }
+        lvl.rawItems.push(...entry.items);
       }
     }
 
     const levelGroups: UserLevelOrdersGroup[] = Array.from(levelMap.entries())
-      .map(([groupKey, grp]) => {
-        const people = grp.orders.reduce((acc, o) => acc + (o.peopleCount || 0), 0);
-        const units = grp.orders.reduce((acc, o) => acc + (o.unitsCount || 0), 0);
-        const finalPrice = grp.orders.reduce(
-          (acc, o) => acc + (o.finalTotalPrice || 0),
-          0
-        );
-        return {
-          groupKey,
-          levelKey: grp.levelKey,
-          levelLabel: grp.levelLabel,
-          levelMetaName:
-            GRADE_LEVEL_META[grp.levelKey]?.shortName || grp.levelKey,
-          ordersCount: grp.orders.length,
-          peopleCount: people,
-          unitsCount: units,
-          totalFinalPrice: finalPrice,
-          orders: grp.orders,
-          items: buildItemsForOrders(grp.orders),
-        };
-      })
+      .map(([groupKey, grp]) => ({
+        groupKey,
+        levelKey: grp.levelKey,
+        levelLabel: grp.levelLabel,
+        levelMetaName:
+          GRADE_LEVEL_META[grp.levelKey]?.shortName || grp.levelKey,
+        ordersCount: grp.orders.length,
+        peopleCount: grp.peopleCount,
+        unitsCount: grp.unitsCount,
+        unitListPrice:
+          grp.unitListPriceEntries > 0
+            ? grp.unitListPriceSum / grp.unitListPriceEntries
+            : 0,
+        discountPercent: grp.discountPercent,
+        totalFinalPrice: grp.totalFinalPrice,
+        orders: grp.orders,
+        items: mergeItemsList(grp.rawItems),
+      }))
       .sort((a, b) => {
         const rankDiff = levelRank(a.levelKey) - levelRank(b.levelKey);
         if (rankDiff !== 0) return rankDiff;
@@ -315,6 +432,8 @@ export function aggregateOrdersByUser(
       totalPeople,
       totalUnits,
       totalFinalPrice,
+      orders: userEntry.orders,
+      primaryOrder: userEntry.orders[0],
       levelGroups,
     });
   }
@@ -340,31 +459,30 @@ export function aggregateAllOrderItems(
   >();
 
   for (const order of orders) {
-    const levelName =
-      order.levelLabel?.trim() ||
-      GRADE_LEVEL_META[order.levelKey]?.shortName ||
-      'Lista';
-    const parsedItems = parseOrderItemsSummary(order.itemsSummary);
-    for (const item of parsedItems) {
-      const cleanBrand = item.brand || 'Sem marca';
-      const key = `${item.name.toLowerCase()}__${cleanBrand.toLowerCase()}__${item.unitLabel.toLowerCase()}`;
-      let entry = map.get(key);
-      if (!entry) {
-        entry = {
-          key,
-          name: item.name,
-          brand: cleanBrand,
-          unitLabel: item.unitLabel,
-          totalQuantity: 0,
-          byLevel: new Map<string, number>(),
-        };
-        map.set(key, entry);
+    const entries = extractOrderLevelEntries(order);
+    for (const entry of entries) {
+      const levelName = entry.levelLabel;
+      for (const item of entry.items) {
+        const cleanBrand = item.brand || 'Sem marca';
+        const key = `${item.name.toLowerCase()}__${cleanBrand.toLowerCase()}__${item.unitLabel.toLowerCase()}`;
+        let bucket = map.get(key);
+        if (!bucket) {
+          bucket = {
+            key,
+            name: item.name,
+            brand: cleanBrand,
+            unitLabel: item.unitLabel,
+            totalQuantity: 0,
+            byLevel: new Map<string, number>(),
+          };
+          map.set(key, bucket);
+        }
+        bucket.totalQuantity += item.totalQuantity;
+        bucket.byLevel.set(
+          levelName,
+          (bucket.byLevel.get(levelName) ?? 0) + item.totalQuantity
+        );
       }
-      entry.totalQuantity += item.quantity;
-      entry.byLevel.set(
-        levelName,
-        (entry.byLevel.get(levelName) ?? 0) + item.quantity
-      );
     }
   }
 

@@ -10,6 +10,7 @@ import {
 import {
   aggregateAllOrderItems,
   aggregateOrdersByGradeLevel,
+  aggregateOrdersByUser,
 } from '../utils/orderAggregation';
 
 interface ConsolidatedOrderViewProps {
@@ -33,11 +34,21 @@ export function ConsolidatedOrderView({
   const consolidatedRows = buildConsolidatedItems(lists, discountPercent);
 
   const aggregatedOrdersByLevel = aggregateOrdersByGradeLevel(orders);
+  const aggregatedOrdersByUser = aggregateOrdersByUser(orders);
   const aggregatedOrderItems = aggregateAllOrderItems(orders);
-  const totalOrderCount = orders.length;
-  const totalOrderPeople = orders.reduce((acc, o) => acc + (o.peopleCount || 0), 0);
-  const totalOrderUnits = orders.reduce((acc, o) => acc + (o.unitsCount || 0), 0);
-  const totalOrderFinal = orders.reduce((acc, o) => acc + (o.finalTotalPrice || 0), 0);
+  const totalOrderCount = aggregatedOrdersByUser.length;
+  const totalOrderPeople = aggregatedOrdersByUser.reduce(
+    (acc, u) => acc + u.totalPeople,
+    0
+  );
+  const totalOrderUnits = aggregatedOrdersByUser.reduce(
+    (acc, u) => acc + u.totalUnits,
+    0
+  );
+  const totalOrderFinal = aggregatedOrdersByUser.reduce(
+    (acc, u) => acc + u.totalFinalPrice,
+    0
+  );
 
   const totalPeople = summaries.reduce((acc, s) => acc + s.peopleCount, 0);
   const totalUnits = summaries.reduce((acc, s) => acc + s.totalPhysicalUnits, 0);
