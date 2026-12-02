@@ -286,6 +286,7 @@ export function DatabaseSpreadsheetView({
   };
 
   const handleSendCurrentListToDatabase = async () => {
+    if (submitting) return;
     setSubmitting(true);
     setErrorMsg('');
     try {
@@ -300,13 +301,15 @@ export function DatabaseSpreadsheetView({
       } else {
         showTempError(result.message);
       }
+    } catch (err) {
+      showTempError(formatFirestoreActionError(err));
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleSendAllListsToDatabase = async () => {
-    if (!onSendAllOrdersToSpreadsheet) return;
+    if (!onSendAllOrdersToSpreadsheet || submitting) return;
     setSubmitting(true);
     setErrorMsg('');
     try {
@@ -316,12 +319,15 @@ export function DatabaseSpreadsheetView({
       } else {
         showTempError(result.message);
       }
+    } catch (err) {
+      showTempError(formatFirestoreActionError(err));
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleAddManualRow = async () => {
+    if (submitting) return;
     setSubmitting(true);
     setErrorMsg('');
     try {
@@ -334,6 +340,8 @@ export function DatabaseSpreadsheetView({
       } else {
         showTempError(result.message);
       }
+    } catch (err) {
+      showTempError(formatFirestoreActionError(err));
     } finally {
       setSubmitting(false);
     }
@@ -659,7 +667,11 @@ export function DatabaseSpreadsheetView({
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Enviar Lista Atual ({activeList.levelLabel})</span>
+            <span>
+              {submitting
+                ? 'Enviando...'
+                : `Enviar Lista Atual (${activeList.levelLabel})`}
+            </span>
           </button>
 
           {onSendAllOrdersToSpreadsheet && filledLists.length > 1 && (
@@ -670,7 +682,11 @@ export function DatabaseSpreadsheetView({
               className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Enviar Todas Preenchidas ({filledLists.length})</span>
+              <span>
+                {submitting
+                  ? 'Enviando...'
+                  : `Enviar Todas Preenchidas (${filledLists.length})`}
+              </span>
             </button>
           )}
 

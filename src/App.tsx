@@ -63,6 +63,7 @@ import {
   sendAllFilledListsToOrdersDatabase,
   sendListToOrdersDatabase,
   SendOrderResult,
+  withTimeout,
 } from './lib/orderSync';
 
 const STORAGE_KEY = 'lista_coletiva_state_v2';
@@ -168,6 +169,55 @@ function mergeAdminTemplateWithUserWorkspace(
   };
 }
 
+function sortOrdersByCreatedDesc(rows: SpreadsheetOrder[]): SpreadsheetOrder[] {
+  const getMs = (ts: unknown): number => {
+    if (
+      ts &&
+      typeof ts === 'object' &&
+      'toMillis' in ts &&
+      typeof (ts as { toMillis: () => number }).toMillis === 'function'
+    ) {
+      return (ts as { toMillis: () => number }).toMillis();
+    }
+    return 0;
+  };
+  return [...rows].sort((a, b) => getMs(b.createdAt) - getMs(a.createdAt));
+}
+
+function getOrdersSignature(rows: SpreadsheetOrder[]): string {
+  const getMs = (ts: unknown): number => {
+    if (
+      ts &&
+      typeof ts === 'object' &&
+      'toMillis' in ts &&
+      typeof (ts as { toMillis: () => number }).toMillis === 'function'
+    ) {
+      return (ts as { toMillis: () => number }).toMillis();
+    }
+    return 0;
+  };
+  return rows
+    .map((o) =>
+      [
+        o.id,
+        o.ownerId,
+        o.ownerName,
+        o.levelKey,
+        o.levelLabel,
+        o.peopleCount,
+        o.itemsCount,
+        o.unitsCount,
+        o.finalTotalPrice,
+        o.status,
+        o.notes,
+        o.itemsSummary.length,
+        getMs(o.updatedAt),
+        Array.isArray(o.levels) ? o.levels.length : 0,
+      ].join(':')
+    )
+    .join('|');
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -198,6 +248,7 @@ export default function App() {
   const pendingLocalSyncRef = useRef(false);
   const adminTemplateRef = useRef<PersistedState | null>(null);
   const userWorkspaceRef = useRef<PersistedState | null>(null);
+  const lastOrdersSignatureRef = useRef<string>('');
   const stateRef = useRef<PersistedState>(state);
   stateRef.current = state;
 
@@ -236,6 +287,7 @@ export default function App() {
         pendingLocalSyncRef.current = false;
         adminTemplateRef.current = null;
         userWorkspaceRef.current = null;
+        lastOrdersSignatureRef.current = '';
         setAppSyncError('');
         if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
           window.history.replaceState(null, '', '/');
@@ -258,7 +310,9 @@ export default function App() {
       }
 
       try {
-        const snap = await getDoc(userRef);
+        const snap = await withTimeout(getDocFromServer(userRef), 4000).catch(() =>
+          withTimeout(getDoc(userRef), 3000)
+        );
         if (!snap.exists()) {
           let assignedRole: UserRole = isSuperAdmin ? 'admin_pleno' : 'usuario';
           let assignedName =
@@ -306,11 +360,17 @@ export default function App() {
             role: assignedRole,
             active: true,
           });
-        } else if (isSuperAdmin && snap.data()?.role !== 'admin_pleno') {
-          await updateDoc(userRef, {
-            role: 'admin_pleno',
-            updatedAt: serverTimestamp(),
-          });
+        } else {
+          const existingAccount = snap.data() as UserAccount;
+          if (isSuperAdmin && existingAccount.role !== 'admin_pleno') {
+            await updateDoc(userRef, {
+              role: 'admin_pleno',
+              updatedAt: serverTimestamp(),
+            });
+            setUserAccount({ ...existingAccount, role: 'admin_pleno' });
+          } else {
+            setUserAccount(existingAccount);
+          }
         }
       } catch (err) {
         console.error('Erro ao inicializar perfil:', err);
@@ -331,7 +391,20 @@ export default function App() {
       doc(db, 'users', firebaseUser.uid),
       (snap) => {
         if (snap.exists()) {
-          setUserAccount(snap.data() as UserAccount);
+          const incoming = snap.data() as UserAccount;
+          setUserAccount((prev) => {
+            if (
+              prev &&
+              prev.uid === incoming.uid &&
+              prev.displayName === incoming.displayName &&
+              prev.email === incoming.email &&
+              prev.role === incoming.role &&
+              prev.active === incoming.active
+            ) {
+              return prev;
+            }
+            return incoming;
+          });
         }
       },
       (err) => {
@@ -341,13 +414,16 @@ export default function App() {
     return () => unsub();
   }, [firebaseUser]);
 
-  // Real-time listener for Spreadsheet Orders (role-scoped)
+  // Real-time listener for Spreadsheet Orders (role-scoped + active server refresh)
+  const accountRole = userAccount?.role;
+  const accountActive = userAccount?.active;
+
   useEffect(() => {
-    if (!firebaseUser || !userAccount) return;
+    if (!firebaseUser || !accountRole) return;
 
     const isAdmin =
-      userAccount.role === 'admin_pleno' ||
-      userAccount.role === 'admin_secundario';
+      accountActive !== false &&
+      (accountRole === 'admin_pleno' || accountRole === 'admin_secundario');
 
     const ordersQuery = isAdmin
       ? query(collection(db, 'orders'))
@@ -356,21 +432,19 @@ export default function App() {
           where('ownerId', '==', firebaseUser.uid)
         );
 
+    const applyOrderRows = (rawRows: SpreadsheetOrder[]) => {
+      const sorted = sortOrdersByCreatedDesc(rawRows);
+      const sig = getOrdersSignature(sorted);
+      if (sig !== lastOrdersSignatureRef.current) {
+        lastOrdersSignatureRef.current = sig;
+        setOrders(sorted);
+      }
+    };
+
     const unsub = onSnapshot(
       ordersQuery,
       (snapshot) => {
-        const rows = snapshot.docs
-          .map((d) => d.data() as SpreadsheetOrder)
-          .sort((a, b) => {
-            const getMs = (ts: unknown): number => {
-              if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
-                return (ts as { toMillis: () => number }).toMillis();
-              }
-              return 0;
-            };
-            return getMs(b.createdAt) - getMs(a.createdAt);
-          });
-        setOrders(rows);
+        applyOrderRows(snapshot.docs.map((d) => d.data() as SpreadsheetOrder));
       },
       (err) => {
         console.error('Erro ao carregar pedidos:', err);
@@ -378,37 +452,35 @@ export default function App() {
       }
     );
 
+    let refreshingOrders = false;
     const refreshOrdersFromServer = () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden' || refreshingOrders) return;
+      refreshingOrders = true;
       getDocsFromServer(ordersQuery)
         .then((snapshot) => {
-          const rows = snapshot.docs
-            .map((d) => d.data() as SpreadsheetOrder)
-            .sort((a, b) => {
-              const getMs = (ts: unknown): number => {
-                if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
-                  return (ts as { toMillis: () => number }).toMillis();
-                }
-                return 0;
-              };
-              return getMs(b.createdAt) - getMs(a.createdAt);
-            });
-          setOrders(rows);
+          applyOrderRows(snapshot.docs.map((d) => d.data() as SpreadsheetOrder));
         })
         .catch(() => {
           // Non-blocking background refresh
+        })
+        .finally(() => {
+          refreshingOrders = false;
         });
     };
 
+    const intervalId = window.setInterval(refreshOrdersFromServer, 10000);
     window.addEventListener('online', refreshOrdersFromServer);
+    window.addEventListener('focus', refreshOrdersFromServer);
     document.addEventListener('visibilitychange', refreshOrdersFromServer);
 
     return () => {
       unsub();
+      window.clearInterval(intervalId);
       window.removeEventListener('online', refreshOrdersFromServer);
+      window.removeEventListener('focus', refreshOrdersFromServer);
       document.removeEventListener('visibilitychange', refreshOrdersFromServer);
     };
-  }, [firebaseUser, userAccount]);
+  }, [firebaseUser?.uid, accountRole, accountActive]);
 
   // Real-time listener for Users & Invites list (only when Admin)
   useEffect(() => {
@@ -451,18 +523,17 @@ export default function App() {
       unsubUsers();
       unsubInvites();
     };
-  }, [firebaseUser, userAccount]);
+  }, [firebaseUser?.uid, accountRole, accountActive]);
 
   const isSharedAdminWorkspace = Boolean(
-    userAccount &&
-      userAccount.active &&
-      (userAccount.role === 'admin_pleno' ||
-        userAccount.role === 'admin_secundario')
+    accountActive &&
+      (accountRole === 'admin_pleno' ||
+        accountRole === 'admin_secundario')
   );
 
   // Real-time listener for shared admin workspace (admin read/write) OR admin-template + user personal workspace (regular user)
   useEffect(() => {
-    if (!firebaseUser || !userAccount) return;
+    if (!firebaseUser || !accountRole) return;
 
     const sharedRef = doc(db, 'shared_workspaces', 'coletiva');
 
@@ -527,8 +598,10 @@ export default function App() {
         }
       );
 
+      let refreshingShared = false;
       const refreshSharedFromServer = () => {
-        if (document.visibilityState === 'hidden' || pendingLocalSyncRef.current) return;
+        if (document.visibilityState === 'hidden' || pendingLocalSyncRef.current || refreshingShared) return;
+        refreshingShared = true;
         getDocFromServer(sharedRef)
           .then((wsSnap) => {
             if (!wsSnap.exists() || pendingLocalSyncRef.current) return;
@@ -548,15 +621,22 @@ export default function App() {
           })
           .catch(() => {
             // Non-blocking background refresh
+          })
+          .finally(() => {
+            refreshingShared = false;
           });
       };
 
+      const sharedInterval = window.setInterval(refreshSharedFromServer, 15000);
       window.addEventListener('online', refreshSharedFromServer);
+      window.addEventListener('focus', refreshSharedFromServer);
       document.addEventListener('visibilitychange', refreshSharedFromServer);
 
       return () => {
         unsub();
+        window.clearInterval(sharedInterval);
         window.removeEventListener('online', refreshSharedFromServer);
+        window.removeEventListener('focus', refreshSharedFromServer);
         document.removeEventListener('visibilitychange', refreshSharedFromServer);
       };
     }
@@ -647,8 +727,10 @@ export default function App() {
       }
     );
 
+    let refreshingTemplate = false;
     const refreshAdminTemplateFromServer = () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden' || refreshingTemplate) return;
+      refreshingTemplate = true;
       getDocFromServer(sharedRef)
         .then((sharedSnap) => {
           if (sharedSnap.exists()) {
@@ -665,19 +747,26 @@ export default function App() {
         })
         .catch(() => {
           // Non-blocking background refresh
+        })
+        .finally(() => {
+          refreshingTemplate = false;
         });
     };
 
+    const templateInterval = window.setInterval(refreshAdminTemplateFromServer, 15000);
     window.addEventListener('online', refreshAdminTemplateFromServer);
+    window.addEventListener('focus', refreshAdminTemplateFromServer);
     document.addEventListener('visibilitychange', refreshAdminTemplateFromServer);
 
     return () => {
       unsubShared();
       unsubPersonal();
+      window.clearInterval(templateInterval);
       window.removeEventListener('online', refreshAdminTemplateFromServer);
+      window.removeEventListener('focus', refreshAdminTemplateFromServer);
       document.removeEventListener('visibilitychange', refreshAdminTemplateFromServer);
     };
-  }, [firebaseUser, userAccount, isSharedAdminWorkspace]);
+  }, [firebaseUser?.uid, accountRole, isSharedAdminWorkspace]);
 
   // Persist state locally + immediate real-time sync to Firestore workspace
   useEffect(() => {
@@ -1049,12 +1138,32 @@ export default function App() {
               type="button"
               disabled={syncingNow}
               onClick={async () => {
-                if (!firebaseUser || !userAccount) return;
+                if (!firebaseUser) return;
                 setSyncingNow(true);
                 setSyncDone(false);
                 try {
-                  if (isSharedAdminWorkspace) {
-                    const wsSnap = await getDocFromServer(doc(db, 'shared_workspaces', 'coletiva'));
+                  const userSnap = await withTimeout(
+                    getDocFromServer(doc(db, 'users', firebaseUser.uid)),
+                    8000
+                  ).catch(() => null);
+                  const latestAccount = userSnap?.exists()
+                    ? (userSnap.data() as UserAccount)
+                    : effectiveAccount;
+                  if (userSnap?.exists()) {
+                    setUserAccount(latestAccount);
+                  }
+
+                  const adminScope =
+                    latestAccount.active &&
+                    (latestAccount.role === 'admin_pleno' ||
+                      latestAccount.role === 'admin_secundario');
+
+                  if (adminScope) {
+                    const wsSnap = await withTimeout(
+                      getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
+                      8000,
+                      'Tempo esgotado ao sincronizar a lista compartilhada.'
+                    );
                     if (wsSnap.exists()) {
                       const data = wsSnap.data();
                       if (Array.isArray(data.lists) && data.lists.length > 0 && data.discountConfig) {
@@ -1068,10 +1177,14 @@ export default function App() {
                       }
                     }
                   } else {
-                    const [sharedSnap, personalSnap] = await Promise.all([
-                      getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
-                      getDocFromServer(doc(db, 'workspaces', firebaseUser.uid)),
-                    ]);
+                    const [sharedSnap, personalSnap] = await withTimeout(
+                      Promise.all([
+                        getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
+                        getDocFromServer(doc(db, 'workspaces', firebaseUser.uid)),
+                      ]),
+                      8000,
+                      'Tempo esgotado ao sincronizar suas listas com o servidor.'
+                    );
 
                     let adminTemplate: PersistedState | null = null;
                     if (sharedSnap.exists()) {
@@ -1107,32 +1220,27 @@ export default function App() {
                     setState(merged);
                   }
 
-                  const isAdmin =
-                    userAccount.role === 'admin_pleno' ||
-                    userAccount.role === 'admin_secundario';
-                  const ordersQuery = isAdmin
+                  const ordersQuery = adminScope
                     ? query(collection(db, 'orders'))
                     : query(
                         collection(db, 'orders'),
                         where('ownerId', '==', firebaseUser.uid)
                       );
-                  const ordersSnap = await getDocsFromServer(ordersQuery);
-                  const rows = ordersSnap.docs
-                    .map((d) => d.data() as SpreadsheetOrder)
-                    .sort((a, b) => {
-                      const getMs = (ts: unknown): number => {
-                        if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
-                          return (ts as { toMillis: () => number }).toMillis();
-                        }
-                        return 0;
-                      };
-                      return getMs(b.createdAt) - getMs(a.createdAt);
-                    });
+                  const ordersSnap = await withTimeout(
+                    getDocsFromServer(ordersQuery),
+                    8000,
+                    'Tempo esgotado ao buscar pedidos no servidor.'
+                  );
+                  const rows = sortOrdersByCreatedDesc(
+                    ordersSnap.docs.map((d) => d.data() as SpreadsheetOrder)
+                  );
+                  lastOrdersSignatureRef.current = getOrdersSignature(rows);
                   setOrders(rows);
                   setSyncDone(true);
                   setTimeout(() => setSyncDone(false), 2500);
                 } catch (err) {
                   console.error('Erro ao sincronizar manualmente:', err);
+                  setAppSyncError(formatFirestoreActionError(err));
                 } finally {
                   setSyncingNow(false);
                 }

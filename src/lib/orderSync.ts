@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  getDocsFromServer,
   query,
   serverTimestamp,
   setDoc,
@@ -38,10 +39,12 @@ export function formatFirestoreActionError(err: unknown): string {
   }
   if (
     code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
     rawMessage.toLowerCase().includes('offline') ||
-    rawMessage.toLowerCase().includes('network')
+    rawMessage.toLowerCase().includes('network') ||
+    rawMessage.toLowerCase().includes('tempo esgotado')
   ) {
-    return 'Sem conexão com o servidor do banco de dados no momento. Verifique sua internet e tente novamente.';
+    return 'Sem resposta rápida do servidor no momento. Verifique sua conexão e tente novamente.';
   }
   if (code === 'unauthenticated') {
     return 'Sua sessão expirou. Saia e entre novamente para continuar enviando pedidos.';
@@ -52,6 +55,28 @@ export function formatFirestoreActionError(err: unknown): string {
   return rawMessage
     ? `Não foi possível salvar no banco de dados: ${rawMessage}`
     : 'Não foi possível salvar no banco de dados. Tente novamente.';
+}
+
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage = 'Tempo esgotado ao comunicar com o servidor.'
+): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          reject(new Error(timeoutMessage));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+    }
+  }
 }
 
 const VALID_LEVEL_KEYS: GradeLevelKey[] = [
@@ -92,7 +117,7 @@ export interface SendOrderResult {
   message: string;
 }
 
-function buildLevelEntryFromList(
+export function buildLevelEntryFromList(
   list: GradeList,
   discountPercent: number
 ): OrderLevelEntry {
@@ -145,6 +170,39 @@ function buildLevelEntryFromList(
     finalTotalPrice: clampNumber(summary.groupFinalTotal, 0, 100000000, 2),
     items,
   };
+}
+
+export function areLevelEntriesEqual(
+  a: OrderLevelEntry,
+  b: OrderLevelEntry
+): boolean {
+  if (
+    a.levelKey !== b.levelKey ||
+    normalizeClass(a.levelLabel) !== normalizeClass(b.levelLabel) ||
+    a.peopleCount !== b.peopleCount ||
+    a.unitsCount !== b.unitsCount ||
+    Math.abs(a.unitListPrice - b.unitListPrice) > 0.009 ||
+    Math.abs(a.discountPercent - b.discountPercent) > 0.01 ||
+    Math.abs(a.finalTotalPrice - b.finalTotalPrice) > 0.009 ||
+    a.items.length !== b.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    const ia = a.items[i];
+    const ib = b.items[i];
+    if (
+      ia.name !== ib.name ||
+      ia.brand !== ib.brand ||
+      ia.unitLabel !== ib.unitLabel ||
+      ia.quantityPerChild !== ib.quantityPerChild ||
+      ia.totalQuantity !== ib.totalQuantity ||
+      Math.abs(ia.unitPrice - ib.unitPrice) > 0.009
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function mergeSameLevelEntries(
@@ -324,13 +382,17 @@ async function fetchOwnerOrders(
   ownerId: string,
   fallbackOrders: SpreadsheetOrder[]
 ): Promise<SpreadsheetOrder[]> {
+  const ownerQuery = query(collection(db, 'orders'), where('ownerId', '==', ownerId));
   try {
-    const snap = await getDocs(
-      query(collection(db, 'orders'), where('ownerId', '==', ownerId))
-    );
-    return snap.docs.map((d) => d.data() as SpreadsheetOrder);
+    const serverSnap = await withTimeout(getDocsFromServer(ownerQuery), 4000);
+    return serverSnap.docs.map((d) => d.data() as SpreadsheetOrder);
   } catch {
-    return fallbackOrders.filter((o) => o.ownerId === ownerId);
+    try {
+      const cacheSnap = await withTimeout(getDocs(ownerQuery), 2000);
+      return cacheSnap.docs.map((d) => d.data() as SpreadsheetOrder);
+    } catch {
+      return fallbackOrders.filter((o) => o.ownerId === ownerId);
+    }
   }
 }
 
@@ -360,13 +422,28 @@ async function upsertUnifiedUserOrder(params: {
   const ownerOrders = await fetchOwnerOrders(currentUser.uid, orders);
   const pendingOrders = ownerOrders.filter((o) => o.status === 'pendente');
 
+  const isAdmin =
+    currentUser.active &&
+    (currentUser.role === 'admin_pleno' ||
+      currentUser.role === 'admin_secundario');
+
   const safeUid =
     currentUser.uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'user';
   const deterministicId = `ord_user_${safeUid}`;
 
-  // Build map of existing level entries from all pending orders of this user
+  const editableOrders = isAdmin ? ownerOrders : pendingOrders;
+
+  if (!isAdmin && pendingOrders.length === 0 && ownerOrders.length > 0) {
+    const existingStatus = ownerOrders[0].status;
+    return {
+      ok: false,
+      message: `Seu pedido único já está com status "${existingStatus}" e não pode ser alterado diretamente. Peça ao administrador para voltar o status para Pendente se precisar editar.`,
+    };
+  }
+
+  // Build map of existing level entries from all editable orders of this user
   const mergedLevelsMap = new Map<string, OrderLevelEntry>();
-  for (const existingOrder of pendingOrders) {
+  for (const existingOrder of editableOrders) {
     const extracted = extractOrderLevelEntries(existingOrder);
     for (const entry of extracted) {
       if (entry.items.length === 0 && entry.unitsCount === 0) continue;
@@ -407,10 +484,10 @@ async function upsertUnifiedUserOrder(params: {
   const safeOwnerEmail =
     rawEmail.length >= 3 ? rawEmail : 'participante@listacoletiva.local';
 
-  if (pendingOrders.length > 0) {
+  if (editableOrders.length > 0) {
     const primaryOrder =
-      pendingOrders.find((o) => o.id === deterministicId) ?? pendingOrders[0];
-    const extraPendingOrders = pendingOrders.filter(
+      editableOrders.find((o) => o.id === deterministicId) ?? editableOrders[0];
+    const extraEditableOrders = editableOrders.filter(
       (o) => o.id !== primaryOrder.id
     );
 
@@ -429,9 +506,15 @@ async function upsertUnifiedUserOrder(params: {
     };
 
     try {
-      await updateDoc(doc(db, 'orders', primaryOrder.id), updatePayload);
-      for (const extra of extraPendingOrders) {
-        await deleteDoc(doc(db, 'orders', extra.id)).catch(() => {});
+      await withTimeout(
+        updateDoc(doc(db, 'orders', primaryOrder.id), updatePayload),
+        15000,
+        'Tempo esgotado ao atualizar seu pedido no servidor. Verifique sua conexão e tente novamente.'
+      );
+      for (const extra of extraEditableOrders) {
+        if (isAdmin || extra.status === 'pendente') {
+          await deleteDoc(doc(db, 'orders', extra.id)).catch(() => {});
+        }
       }
       return {
         ok: true,
@@ -452,10 +535,7 @@ async function upsertUnifiedUserOrder(params: {
     }
   }
 
-  const idTakenByNonPending = ownerOrders.some((o) => o.id === deterministicId);
-  const newOrderId = idTakenByNonPending
-    ? `${deterministicId.slice(0, 110)}_${Date.now()}`
-    : deterministicId;
+  const newOrderId = deterministicId;
 
   const createPayload = {
     id: newOrderId,
@@ -479,7 +559,11 @@ async function upsertUnifiedUserOrder(params: {
   };
 
   try {
-    await setDoc(doc(db, 'orders', newOrderId), createPayload);
+    await withTimeout(
+      setDoc(doc(db, 'orders', newOrderId), createPayload),
+      15000,
+      'Tempo esgotado ao enviar seu pedido para o servidor. Verifique sua conexão e tente novamente.'
+    );
     return {
       ok: true,
       mode: 'created',
@@ -529,6 +613,21 @@ export async function sendAllFilledListsToOrdersDatabase(params: {
   });
 }
 
+export async function syncSentListsToOrdersDatabase(params: {
+  currentUser: UserAccount;
+  listsToSync: GradeList[];
+  discountPercent: number;
+  orders: SpreadsheetOrder[];
+}): Promise<SendOrderResult> {
+  return upsertUnifiedUserOrder({
+    currentUser: params.currentUser,
+    listsToSend: params.listsToSync,
+    discountPercent: params.discountPercent,
+    orders: params.orders,
+    allowIncrementalSum: false,
+  });
+}
+
 export async function createManualOrderRow(params: {
   currentUser: UserAccount;
   activeList?: GradeList;
@@ -568,7 +667,11 @@ export async function createManualOrderRow(params: {
   };
 
   try {
-    await setDoc(doc(db, 'orders', orderId), payload);
+    await withTimeout(
+      setDoc(doc(db, 'orders', orderId), payload),
+      15000,
+      'Tempo esgotado ao adicionar linha manual. Verifique sua conexão e tente novamente.'
+    );
     return {
       ok: true,
       mode: 'created',
