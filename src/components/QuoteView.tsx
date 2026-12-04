@@ -87,6 +87,17 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
   const consolidatedQuoteLines = useMemo(() => {
     const map = new Map<string, QuoteLine>();
     const multiplier = 1 - discountPercent / 100;
+    const adminPriceByName = new Map<string, number>();
+    for (const l of lists) {
+      for (const it of l.items) {
+        if (it.unitPrice > 0) {
+          const key = it.name.trim().toLowerCase();
+          if (!adminPriceByName.has(key)) {
+            adminPriceByName.set(key, it.unitPrice);
+          }
+        }
+      }
+    }
 
     const addEntry = (
       name: string,
@@ -129,8 +140,9 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
       for (const entry of entries) {
         const sourceLabel = `${order.ownerName} (${entry.levelLabel})`;
         for (const item of entry.items) {
+          const manualAdminPrice = adminPriceByName.get(item.name.trim().toLowerCase()) ?? 0;
           const refUnit =
-            item.unitPrice > 0 ? item.unitPrice * multiplier : null;
+            manualAdminPrice > 0 ? manualAdminPrice * multiplier : null;
           addEntry(
             item.name,
             item.brand,
@@ -164,7 +176,7 @@ export function QuoteView({ orders, lists, discountPercent }: QuoteViewProps) {
     return Array.from(map.values()).sort((a, b) =>
       compareItemNamesAlpha(a.name, b.name)
     );
-  }, [selectedOrders, selectedLists, discountPercent]);
+  }, [selectedOrders, selectedLists, lists, discountPercent]);
 
   const totalSelectedPeople = useMemo(() => {
     const orderPeople = selectedOrders.reduce(

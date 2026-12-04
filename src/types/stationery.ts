@@ -21,6 +21,7 @@ export interface StationeryItem {
   brand: string;
   unitPrice: number;
   custom?: boolean;
+  pinned?: boolean;
   notes?: string;
 }
 
@@ -30,6 +31,7 @@ export interface GradeList {
   levelLabel: string;
   peopleCount: number;
   items: StationeryItem[];
+  dismissedAdminIds?: string[];
 }
 
 export interface DiscountTier {

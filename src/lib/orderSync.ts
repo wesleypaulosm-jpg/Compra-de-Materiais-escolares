@@ -3,13 +3,12 @@ import {
   deleteDoc,
   doc,
   getDocs,
-  getDocsFromServer,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
-} from 'firebase/firestore';
+} from 'firebase/firestore/lite';
 import { compareItemNamesAlpha, GRADE_LEVEL_META } from '../data/catalog';
 import {
   GradeLevelKey,
@@ -22,7 +21,7 @@ import {
 } from '../types/stationery';
 import { calculateListSummary } from '../utils/calculations';
 import { extractOrderLevelEntries } from '../utils/orderAggregation';
-import { db } from './firebase';
+import { liteDb } from './firebase';
 
 export function formatFirestoreActionError(err: unknown): string {
   const code =
@@ -48,6 +47,12 @@ export function formatFirestoreActionError(err: unknown): string {
   }
   if (code === 'unauthenticated') {
     return 'Sua sessão expirou. Saia e entre novamente para continuar enviando pedidos.';
+  }
+  if (
+    code === 'resource-exhausted' ||
+    rawMessage.toLowerCase().includes('quota')
+  ) {
+    return 'A cota diária gratuita de gravações do Firebase foi atingida hoje. O limite reinicia automaticamente amanhã; pedidos enviados em excesso por abas antigas devem ser evitados mantendo a versão atualizada aberta.';
   }
   if (code === 'invalid-argument') {
     return 'Algum campo do pedido contém valor inválido. Revise os dados da lista e tente novamente.';
@@ -382,17 +387,12 @@ async function fetchOwnerOrders(
   ownerId: string,
   fallbackOrders: SpreadsheetOrder[]
 ): Promise<SpreadsheetOrder[]> {
-  const ownerQuery = query(collection(db, 'orders'), where('ownerId', '==', ownerId));
+  const ownerQuery = query(collection(liteDb, 'orders'), where('ownerId', '==', ownerId));
   try {
-    const serverSnap = await withTimeout(getDocsFromServer(ownerQuery), 4000);
+    const serverSnap = await withTimeout(getDocs(ownerQuery), 6000);
     return serverSnap.docs.map((d) => d.data() as SpreadsheetOrder);
   } catch {
-    try {
-      const cacheSnap = await withTimeout(getDocs(ownerQuery), 2000);
-      return cacheSnap.docs.map((d) => d.data() as SpreadsheetOrder);
-    } catch {
-      return fallbackOrders.filter((o) => o.ownerId === ownerId);
-    }
+    return fallbackOrders.filter((o) => o.ownerId === ownerId);
   }
 }
 
@@ -507,13 +507,13 @@ async function upsertUnifiedUserOrder(params: {
 
     try {
       await withTimeout(
-        updateDoc(doc(db, 'orders', primaryOrder.id), updatePayload),
-        15000,
+        updateDoc(doc(liteDb, 'orders', primaryOrder.id), updatePayload),
+        12000,
         'Tempo esgotado ao atualizar seu pedido no servidor. Verifique sua conexão e tente novamente.'
       );
       for (const extra of extraEditableOrders) {
         if (isAdmin || extra.status === 'pendente') {
-          await deleteDoc(doc(db, 'orders', extra.id)).catch(() => {});
+          await deleteDoc(doc(liteDb, 'orders', extra.id)).catch(() => {});
         }
       }
       return {
@@ -560,8 +560,8 @@ async function upsertUnifiedUserOrder(params: {
 
   try {
     await withTimeout(
-      setDoc(doc(db, 'orders', newOrderId), createPayload),
-      15000,
+      setDoc(doc(liteDb, 'orders', newOrderId), createPayload),
+      12000,
       'Tempo esgotado ao enviar seu pedido para o servidor. Verifique sua conexão e tente novamente.'
     );
     return {
@@ -668,8 +668,8 @@ export async function createManualOrderRow(params: {
 
   try {
     await withTimeout(
-      setDoc(doc(db, 'orders', orderId), payload),
-      15000,
+      setDoc(doc(liteDb, 'orders', orderId), payload),
+      12000,
       'Tempo esgotado ao adicionar linha manual. Verifique sua conexão e tente novamente.'
     );
     return {
@@ -679,6 +679,82 @@ export async function createManualOrderRow(params: {
     };
   } catch (err) {
     console.error('Erro ao adicionar linha manual:', err);
+    return {
+      ok: false,
+      message: formatFirestoreActionError(err),
+    };
+  }
+}
+
+export async function deleteAssembledLevelFromOrders(params: {
+  currentUser: UserAccount;
+  orders: SpreadsheetOrder[];
+  levelKey: GradeLevelKey;
+  levelLabel: string;
+  discountPercent: number;
+}): Promise<SendOrderResult> {
+  const { currentUser, orders, levelKey, levelLabel, discountPercent } = params;
+  const targetKey = levelEntryKey(levelKey, levelLabel);
+  let affected = 0;
+
+  try {
+    for (const order of orders) {
+      const entries = extractOrderLevelEntries(order);
+      const hasTarget = entries.some(
+        (lvl) => levelEntryKey(lvl.levelKey, lvl.levelLabel) === targetKey
+      );
+      if (!hasTarget) continue;
+
+      const remaining = entries.filter(
+        (lvl) => levelEntryKey(lvl.levelKey, lvl.levelLabel) !== targetKey
+      );
+      affected += 1;
+
+      if (remaining.length === 0) {
+        if (currentUser.role === 'admin_pleno') {
+          await withTimeout(
+            deleteDoc(doc(liteDb, 'orders', order.id)),
+            10000,
+            'Tempo esgotado ao excluir a lista montada no servidor.'
+          );
+        } else {
+          await withTimeout(
+            updateDoc(doc(liteDb, 'orders', order.id), {
+              levels: [],
+              itemsCount: 0,
+              unitsCount: 0,
+              unitListPrice: 0,
+              finalTotalPrice: 0,
+              itemsSummary: '',
+              updatedAt: serverTimestamp(),
+            }),
+            10000,
+            'Tempo esgotado ao limpar a lista montada no servidor.'
+          );
+        }
+      } else {
+        const unified = buildUnifiedOrderStats(remaining, discountPercent);
+        await withTimeout(
+          updateDoc(doc(liteDb, 'orders', order.id), {
+            ...unified,
+            updatedAt: serverTimestamp(),
+          }),
+          10000,
+          'Tempo esgotado ao atualizar os pedidos da lista montada.'
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'updated',
+      message:
+        affected > 0
+          ? `Lista montada de "${levelLabel}" deletada com sucesso.`
+          : `Nenhum pedido encontrado para "${levelLabel}".`,
+    };
+  } catch (err) {
+    console.error('Erro ao deletar lista montada:', err);
     return {
       ok: false,
       message: formatFirestoreActionError(err),

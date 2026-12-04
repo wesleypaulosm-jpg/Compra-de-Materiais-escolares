@@ -1,6 +1,11 @@
 import { Minus, Plus, Trash2, Users } from 'lucide-react';
 import { GRADE_LEVEL_META } from '../data/catalog';
-import { DiscountConfig, GradeLevelKey, GradeList } from '../types/stationery';
+import {
+  DiscountConfig,
+  GradeLevelKey,
+  GradeList,
+  SpreadsheetOrder,
+} from '../types/stationery';
 import {
   calculateListSummary,
   formatBRL,
@@ -8,6 +13,7 @@ import {
   getActiveDiscountTier,
   getNextDiscountTier,
 } from '../utils/calculations';
+import { buildAdminMasterPurchaseData } from '../utils/orderAggregation';
 
 interface GroupControlsBarProps {
   lists: GradeList[];
@@ -15,6 +21,7 @@ interface GroupControlsBarProps {
   discountPercent: number;
   discountConfig: DiscountConfig;
   isAdmin?: boolean;
+  orders?: SpreadsheetOrder[];
   onSelectList: (id: string) => void;
   onAddList: (levelKey: GradeLevelKey) => void;
   onRemoveList: (id: string) => void;
@@ -30,6 +37,7 @@ export function GroupControlsBar({
   discountPercent,
   discountConfig,
   isAdmin = false,
+  orders = [],
   onSelectList,
   onAddList,
   onRemoveList,
@@ -54,6 +62,11 @@ export function GroupControlsBar({
   const grandTotalUnits = allSummaries.reduce((acc, s) => acc + s.totalPhysicalUnits, 0);
   const grandSavings = grandTotalBase - grandTotalFinal;
 
+  const masterLevels = isAdmin && orders.length > 0
+    ? buildAdminMasterPurchaseData(lists, orders, discountPercent).levels
+    : [];
+  const normLabel = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+
   return (
     <section aria-label="Configuração do grupo e cálculo de valores" className="space-y-6">
       {/* Multi-level selector strip */}
@@ -61,6 +74,15 @@ export function GroupControlsBar({
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/90 p-1.5">
           {lists.map((list) => {
             const isSelected = list.id === activeList.id;
+            const fedLevel = masterLevels.find(
+              (ml) =>
+                ml.linkedListId === list.id ||
+                (ml.levelKey === list.levelKey &&
+                  normLabel(ml.levelLabel) === normLabel(list.levelLabel))
+            );
+            const hasFedOrders = Boolean(
+              fedLevel && (fedLevel.usersCount > 0 || fedLevel.unitsCount > 0)
+            );
             return (
               <button
                 key={list.id}
@@ -84,7 +106,9 @@ export function GroupControlsBar({
                     isSelected ? 'text-slate-950' : 'text-emerald-100'
                   }`}
                 >
-                  {list.peopleCount} {list.peopleCount === 1 ? 'pessoa' : 'pessoas'}
+                  {hasFedOrders && fedLevel
+                    ? `${fedLevel.usersCount} ${fedLevel.usersCount === 1 ? 'pedido' : 'pedidos'} · ${formatNumber(fedLevel.unitsCount)} un`
+                    : `${list.peopleCount} ${list.peopleCount === 1 ? 'pessoa' : 'pessoas'}`}
                 </span>
               </button>
             );
@@ -311,16 +335,20 @@ export function GroupControlsBar({
             </span>
             <div className="mt-1.5 flex items-baseline gap-2">
               <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                {formatBRL(activeSummary.perChildFinalTotal)}
+                {activeSummary.perChildBaseTotal > 0
+                  ? formatBRL(activeSummary.perChildFinalTotal)
+                  : 'A definir'}
               </span>
-              {discountPercent > 0 && (
+              {discountPercent > 0 && activeSummary.perChildBaseTotal > 0 && (
                 <span className="font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500 line-through">
                   {formatBRL(activeSummary.perChildBaseTotal)}
                 </span>
               )}
             </div>
             <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-400 font-medium tabular-nums">
-              {discountPercent > 0
+              {activeSummary.perChildBaseTotal <= 0
+                ? 'Preços definidos manualmente pelo administrador'
+                : discountPercent > 0
                 ? `Economia de ${formatBRL(
                     activeSummary.perChildBaseTotal - activeSummary.perChildFinalTotal
                   )} por lista`
@@ -339,11 +367,15 @@ export function GroupControlsBar({
             </span>
             <div className="mt-1.5 flex items-baseline gap-2">
               <span className="font-mono text-2xl font-bold tabular-nums text-blue-700 dark:text-blue-400">
-                {formatBRL(isAdmin && lists.length > 1 ? grandTotalFinal : activeSummary.groupFinalTotal)}
+                {(isAdmin && lists.length > 1 ? grandTotalBase : activeSummary.groupBaseTotal) > 0
+                  ? formatBRL(isAdmin && lists.length > 1 ? grandTotalFinal : activeSummary.groupFinalTotal)
+                  : 'A definir'}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-              {(isAdmin && lists.length > 1 ? grandSavings : activeSummary.groupSavings) > 0 ? (
+              {(isAdmin && lists.length > 1 ? grandTotalBase : activeSummary.groupBaseTotal) <= 0 ? (
+                'Aguardando definição manual de preços'
+              ) : (isAdmin && lists.length > 1 ? grandSavings : activeSummary.groupSavings) > 0 ? (
                 <>
                   Economia total:{' '}
                   <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">

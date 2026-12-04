@@ -5,7 +5,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-} from 'firebase/firestore';
+} from 'firebase/firestore/lite';
 import {
   ChevronDown,
   ChevronRight,
@@ -24,9 +24,9 @@ import {
 import { GRADE_LEVEL_META } from '../data/catalog';
 import {
   createSecondaryAuthUser,
-  db,
   emailToSafeId,
   handleFirestoreError,
+  liteDb,
   OperationType,
 } from '../lib/firebase';
 import {
@@ -64,6 +64,7 @@ interface DatabaseSpreadsheetViewProps {
   allLists?: GradeList[];
   discountPercent: number;
   onSendAllOrdersToSpreadsheet?: () => Promise<SendOrderResult>;
+  onOrdersChanged?: () => void;
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -184,6 +185,7 @@ export function DatabaseSpreadsheetView({
   allLists,
   discountPercent,
   onSendAllOrdersToSpreadsheet,
+  onOrdersChanged,
 }: DatabaseSpreadsheetViewProps) {
   const [subTab, setSubTab] = useState<'orders' | 'users'>('orders');
   const [search, setSearch] = useState('');
@@ -297,6 +299,7 @@ export function DatabaseSpreadsheetView({
         orders,
       });
       if (result.ok) {
+        onOrdersChanged?.();
         showTempFeedback(result.message);
       } else {
         showTempError(result.message);
@@ -315,6 +318,7 @@ export function DatabaseSpreadsheetView({
     try {
       const result = await onSendAllOrdersToSpreadsheet();
       if (result.ok) {
+        onOrdersChanged?.();
         showTempFeedback(result.message);
       } else {
         showTempError(result.message);
@@ -336,6 +340,7 @@ export function DatabaseSpreadsheetView({
         activeList,
       });
       if (result.ok) {
+        onOrdersChanged?.();
         showTempFeedback(result.message);
       } else {
         showTempError(result.message);
@@ -396,8 +401,9 @@ export function DatabaseSpreadsheetView({
           nextPayload.notes = patch.notes.slice(0, 500);
         }
 
-        await updateDoc(doc(db, 'orders', order.id), nextPayload);
+        await updateDoc(doc(liteDb, 'orders', order.id), nextPayload);
       }
+      onOrdersChanged?.();
     } catch (err) {
       console.error('Erro ao atualizar linha da planilha:', err);
       showTempError(formatFirestoreActionError(err));
@@ -407,8 +413,9 @@ export function DatabaseSpreadsheetView({
   const handleDeleteUserOrders = async (userOrders: SpreadsheetOrder[]) => {
     try {
       for (const ord of userOrders) {
-        await deleteDoc(doc(db, 'orders', ord.id));
+        await deleteDoc(doc(liteDb, 'orders', ord.id));
       }
+      onOrdersChanged?.();
       showTempFeedback('Registro removido da planilha.');
     } catch (err) {
       console.error('Erro ao excluir pedido:', err);
@@ -419,7 +426,7 @@ export function DatabaseSpreadsheetView({
   const handleChangeUserRole = async (targetUser: UserAccount, nextRole: UserRole) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
     try {
-      await updateDoc(doc(db, 'users', targetUser.uid), {
+      await updateDoc(doc(liteDb, 'users', targetUser.uid), {
         role: nextRole,
         updatedAt: serverTimestamp(),
       });
@@ -435,7 +442,7 @@ export function DatabaseSpreadsheetView({
   const handleToggleUserActive = async (targetUser: UserAccount) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
     try {
-      await updateDoc(doc(db, 'users', targetUser.uid), {
+      await updateDoc(doc(liteDb, 'users', targetUser.uid), {
         active: !targetUser.active,
         updatedAt: serverTimestamp(),
       });
@@ -486,7 +493,7 @@ export function DatabaseSpreadsheetView({
           );
           const userDocPath = `users/${created.uid}`;
           try {
-            await setDoc(doc(db, 'users', created.uid), {
+            await setDoc(doc(liteDb, 'users', created.uid), {
               uid: created.uid,
               displayName: trimmedName.slice(0, 100),
               email: created.email.slice(0, 150),
@@ -525,7 +532,7 @@ export function DatabaseSpreadsheetView({
           }
           // If auth/operation-not-allowed, fall through to create invite + inform admin clearly
           const inviteId = emailToSafeId(trimmedEmail);
-          await setDoc(doc(db, 'invites', inviteId), {
+          await setDoc(doc(liteDb, 'invites', inviteId), {
             id: inviteId,
             email: trimmedEmail.slice(0, 150),
             displayName: trimmedName.slice(0, 100),
@@ -547,7 +554,7 @@ export function DatabaseSpreadsheetView({
       const inviteId = emailToSafeId(trimmedEmail);
       const invitePath = `invites/${inviteId}`;
       try {
-        await setDoc(doc(db, 'invites', inviteId), {
+        await setDoc(doc(liteDb, 'invites', inviteId), {
           id: inviteId,
           email: trimmedEmail.slice(0, 150),
           displayName: trimmedName.slice(0, 100),
@@ -574,7 +581,7 @@ export function DatabaseSpreadsheetView({
   const handleDeleteInvite = async (inviteId: string) => {
     if (!isPleno) return;
     try {
-      await deleteDoc(doc(db, 'invites', inviteId));
+      await deleteDoc(doc(liteDb, 'invites', inviteId));
       showTempFeedback('Pré-cadastro removido.');
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `invites/${inviteId}`);

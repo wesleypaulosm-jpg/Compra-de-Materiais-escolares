@@ -7,20 +7,26 @@ import {
 } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
   doc,
-  getDoc,
-  getDocFromServer,
-  getDocsFromServer,
   onSnapshot,
   orderBy,
   query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
   where,
 } from 'firebase/firestore';
+import {
+  collection as liteCollection,
+  deleteDoc as liteDeleteDoc,
+  doc as liteDoc,
+  getDoc as liteGetDoc,
+  getDocs as liteGetDocs,
+  query as liteQuery,
+  serverTimestamp as liteServerTimestamp,
+  setDoc as liteSetDoc,
+  updateDoc as liteUpdateDoc,
+  where as liteWhere,
+} from 'firebase/firestore/lite';
 import { Check, LogOut, Moon, RefreshCw, Sun } from 'lucide-react';
+import { AdminLiveMasterListsPanel } from './components/AdminLiveMasterListsPanel';
 import { AuthPage } from './components/AuthPage';
 import { ConsolidatedOrderView } from './components/ConsolidatedOrderView';
 import { DatabaseSpreadsheetView } from './components/DatabaseSpreadsheetView';
@@ -41,6 +47,7 @@ import {
   db,
   emailToSafeId,
   handleFirestoreError,
+  liteDb,
   OperationType,
   SUPER_ADMIN_EMAIL,
 } from './lib/firebase';
@@ -59,12 +66,18 @@ import {
   getEffectiveDiscountPercent,
 } from './utils/calculations';
 import {
+  deleteAssembledLevelFromOrders,
   formatFirestoreActionError,
   sendAllFilledListsToOrdersDatabase,
   sendListToOrdersDatabase,
   SendOrderResult,
   withTimeout,
 } from './lib/orderSync';
+import {
+  buildAdminMasterPurchaseData,
+  buildPurchaseOrderShareText,
+  MasterPurchaseItem,
+} from './utils/orderAggregation';
 
 const STORAGE_KEY = 'lista_coletiva_state_v2';
 const THEME_KEY = 'lista_coletiva_theme';
@@ -82,12 +95,15 @@ const ROLE_LABELS: Record<UserRole, string> = {
 };
 
 function createInitialList(levelKey: GradeLevelKey, peopleCount = 10): GradeList {
+  const predefinedItems = buildItemsForLevel(levelKey).filter(
+    (i) => i.quantityPerChild > 0
+  );
   return {
     id: `list-${levelKey}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     levelKey,
     levelLabel: GRADE_LEVEL_META[levelKey].shortName,
     peopleCount,
-    items: [],
+    items: predefinedItems,
   };
 }
 
@@ -122,6 +138,20 @@ function mergeAdminTemplateWithUserWorkspace(
   adminTemplate: PersistedState,
   userWorkspace: PersistedState | null
 ): PersistedState {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+  const globalAdminPriceByName = new Map<string, number>();
+  for (const al of adminTemplate.lists) {
+    if (!Array.isArray(al.items)) continue;
+    for (const item of al.items) {
+      if (item.unitPrice > 0) {
+        const key = norm(item.name);
+        if (!globalAdminPriceByName.has(key)) {
+          globalAdminPriceByName.set(key, item.unitPrice);
+        }
+      }
+    }
+  }
+
   const userListById = new Map<string, GradeList>();
   if (userWorkspace && Array.isArray(userWorkspace.lists)) {
     for (const ul of userWorkspace.lists) {
@@ -130,13 +160,78 @@ function mergeAdminTemplateWithUserWorkspace(
   }
 
   const mergedLists: GradeList[] = adminTemplate.lists.map((adminList) => {
+    const adminItems = Array.isArray(adminList.items) ? adminList.items : [];
+    const localAdminPriceByName = new Map<string, number>();
+    for (const item of adminItems) {
+      if (item.unitPrice > 0) {
+        localAdminPriceByName.set(norm(item.name), item.unitPrice);
+      }
+    }
+
     const userList = userListById.get(adminList.id);
     if (!userList) {
       return {
         ...adminList,
-        items: Array.isArray(adminList.items) ? adminList.items : [],
+        items: adminItems,
       };
     }
+
+    const rawUserItems = Array.isArray(userList.items)
+      ? userList.items
+      : adminItems;
+
+    const dismissedSet = new Set(
+      Array.isArray(userList.dismissedAdminIds) ? userList.dismissedAdminIds : []
+    );
+
+    const syncedItems = rawUserItems.map((ui) => {
+      const key = norm(ui.name);
+      const adminPrice =
+        localAdminPriceByName.get(key) ?? globalAdminPriceByName.get(key) ?? 0;
+      const adminMatch = adminItems.find(
+        (ai) => ai.id === ui.id || norm(ai.name) === key
+      );
+      const resolvedPinned =
+        typeof ui.pinned === 'boolean' ? ui.pinned : adminMatch?.pinned;
+      const updatedItem: StationeryItem = {
+        ...ui,
+        unitPrice: adminPrice,
+      };
+      if (typeof resolvedPinned === 'boolean') {
+        updatedItem.pinned = resolvedPinned;
+      } else {
+        delete updatedItem.pinned;
+      }
+      return updatedItem;
+    });
+
+    // Propagate any newly added/fixed admin items into the user's pre-defined list
+    const existingIds = new Set(syncedItems.map((i) => i.id));
+    const existingNames = new Set(syncedItems.map((i) => norm(i.name)));
+    const newFromAdmin: StationeryItem[] = [];
+    for (const ai of adminItems) {
+      const nameKey = norm(ai.name);
+      const wasDismissed =
+        dismissedSet.has(ai.id) || dismissedSet.has(`name:${nameKey}`);
+      if (
+        !existingIds.has(ai.id) &&
+        !existingNames.has(nameKey) &&
+        !wasDismissed
+      ) {
+        existingIds.add(ai.id);
+        existingNames.add(nameKey);
+        newFromAdmin.push({
+          ...ai,
+          unitPrice:
+            localAdminPriceByName.get(nameKey) ??
+            globalAdminPriceByName.get(nameKey) ??
+            ai.unitPrice,
+        });
+      }
+    }
+
+    const mergedItems =
+      newFromAdmin.length > 0 ? [...syncedItems, ...newFromAdmin] : syncedItems;
 
     return {
       id: adminList.id,
@@ -148,11 +243,10 @@ function mergeAdminTemplateWithUserWorkspace(
         userList.peopleCount >= 1
           ? Math.min(999, Math.round(userList.peopleCount))
           : adminList.peopleCount,
-      items: Array.isArray(userList.items)
-        ? userList.items
-        : Array.isArray(adminList.items)
-        ? adminList.items
-        : [],
+      items: mergedItems,
+      ...(userList.dismissedAdminIds && userList.dismissedAdminIds.length > 0
+        ? { dismissedAdminIds: userList.dismissedAdminIds }
+        : {}),
     };
   });
 
@@ -296,7 +390,7 @@ export default function App() {
         return;
       }
 
-      const userRef = doc(db, 'users', user.uid);
+      const userRef = liteDoc(liteDb, 'users', user.uid);
       const isSuperAdmin =
         user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
         user.emailVerified;
@@ -310,9 +404,7 @@ export default function App() {
       }
 
       try {
-        const snap = await withTimeout(getDocFromServer(userRef), 4000).catch(() =>
-          withTimeout(getDoc(userRef), 3000)
-        );
+        const snap = await withTimeout(liteGetDoc(userRef), 6000);
         if (!snap.exists()) {
           let assignedRole: UserRole = isSuperAdmin ? 'admin_pleno' : 'usuario';
           let assignedName =
@@ -324,8 +416,8 @@ export default function App() {
           // Check if pre-registered via /invites/{emailSafeId}
           if (!isSuperAdmin && user.email && user.emailVerified) {
             try {
-              const inviteRef = doc(db, 'invites', emailToSafeId(user.email));
-              const inviteSnap = await getDoc(inviteRef);
+              const inviteRef = liteDoc(liteDb, 'invites', emailToSafeId(user.email));
+              const inviteSnap = await withTimeout(liteGetDoc(inviteRef), 4000);
               if (inviteSnap.exists()) {
                 const inv = inviteSnap.data() as UserInvite;
                 if (inv.role === 'admin_secundario' || inv.role === 'usuario') {
@@ -334,7 +426,7 @@ export default function App() {
                 if (inv.displayName) {
                   assignedName = inv.displayName;
                 }
-                await deleteDoc(inviteRef).catch(() => {});
+                await liteDeleteDoc(inviteRef).catch(() => {});
               }
             } catch {
               // Non-blocking invite check
@@ -349,10 +441,10 @@ export default function App() {
             email: (user.email || 'sem-email@local.com').slice(0, 150),
             role: assignedRole,
             active: true,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+            createdAt: liteServerTimestamp(),
+            updatedAt: liteServerTimestamp(),
           };
-          await setDoc(userRef, newAccount);
+          await withTimeout(liteSetDoc(userRef, newAccount), 8000);
           setUserAccount({
             uid: user.uid,
             displayName: cleanName,
@@ -363,10 +455,13 @@ export default function App() {
         } else {
           const existingAccount = snap.data() as UserAccount;
           if (isSuperAdmin && existingAccount.role !== 'admin_pleno') {
-            await updateDoc(userRef, {
-              role: 'admin_pleno',
-              updatedAt: serverTimestamp(),
-            });
+            await withTimeout(
+              liteUpdateDoc(userRef, {
+                role: 'admin_pleno',
+                updatedAt: liteServerTimestamp(),
+              }),
+              8000
+            );
             setUserAccount({ ...existingAccount, role: 'admin_pleno' });
           } else {
             setUserAccount(existingAccount);
@@ -432,6 +527,13 @@ export default function App() {
           where('ownerId', '==', firebaseUser.uid)
         );
 
+    const liteOrdersQuery = isAdmin
+      ? liteQuery(liteCollection(liteDb, 'orders'))
+      : liteQuery(
+          liteCollection(liteDb, 'orders'),
+          liteWhere('ownerId', '==', firebaseUser.uid)
+        );
+
     const applyOrderRows = (rawRows: SpreadsheetOrder[]) => {
       const sorted = sortOrdersByCreatedDesc(rawRows);
       const sig = getOrdersSignature(sorted);
@@ -456,7 +558,7 @@ export default function App() {
     const refreshOrdersFromServer = () => {
       if (document.visibilityState === 'hidden' || refreshingOrders) return;
       refreshingOrders = true;
-      getDocsFromServer(ordersQuery)
+      withTimeout(liteGetDocs(liteOrdersQuery), 8000)
         .then((snapshot) => {
           applyOrderRows(snapshot.docs.map((d) => d.data() as SpreadsheetOrder));
         })
@@ -566,7 +668,10 @@ export default function App() {
 
           // If shared admin workspace does not exist yet, seed once from personal workspace if present
           try {
-            const personalSnap = await getDoc(doc(db, 'workspaces', firebaseUser.uid));
+            const personalSnap = await withTimeout(
+              liteGetDoc(liteDoc(liteDb, 'workspaces', firebaseUser.uid)),
+              6000
+            );
             if (personalSnap.exists()) {
               const pData = personalSnap.data();
               if (Array.isArray(pData.lists) && pData.lists.length > 0 && pData.discountConfig) {
@@ -577,12 +682,15 @@ export default function App() {
                 };
                 lastSyncedWorkspaceJsonRef.current = JSON.stringify(seededState);
                 setState(seededState);
-                await setDoc(sharedRef, {
-                  id: 'coletiva',
-                  updatedBy: firebaseUser.uid,
-                  ...seededState,
-                  updatedAt: serverTimestamp(),
-                });
+                await withTimeout(
+                  liteSetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva'), {
+                    id: 'coletiva',
+                    updatedBy: firebaseUser.uid,
+                    ...seededState,
+                    updatedAt: liteServerTimestamp(),
+                  }),
+                  8000
+                );
               }
             }
           } catch {
@@ -602,7 +710,7 @@ export default function App() {
       const refreshSharedFromServer = () => {
         if (document.visibilityState === 'hidden' || pendingLocalSyncRef.current || refreshingShared) return;
         refreshingShared = true;
-        getDocFromServer(sharedRef)
+        withTimeout(liteGetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva')), 8000)
           .then((wsSnap) => {
             if (!wsSnap.exists() || pendingLocalSyncRef.current) return;
             const data = wsSnap.data();
@@ -731,7 +839,7 @@ export default function App() {
     const refreshAdminTemplateFromServer = () => {
       if (document.visibilityState === 'hidden' || refreshingTemplate) return;
       refreshingTemplate = true;
-      getDocFromServer(sharedRef)
+      withTimeout(liteGetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva')), 8000)
         .then((sharedSnap) => {
           if (sharedSnap.exists()) {
             const data = sharedSnap.data();
@@ -778,18 +886,60 @@ export default function App() {
 
     if (!firebaseUser || !userAccount || !workspaceLoadedRef.current) return;
 
-    const boundedLists = state.lists.slice(0, 25).map((l) => ({
-      ...l,
-      levelLabel:
-        l.levelLabel.trim().slice(0, 120) ||
-        GRADE_LEVEL_META[l.levelKey]?.shortName ||
-        'Lista Escolar',
-      items: l.items.slice(0, 500),
-    }));
+    const sanitizeItemForFirestore = (item: StationeryItem): StationeryItem => {
+      const clean: StationeryItem = {
+        id: String(item.id || `item-${Date.now()}`),
+        name: String(item.name || 'Material').slice(0, 200),
+        category: item.category || 'organizacao',
+        unitLabel: String(item.unitLabel || 'un').slice(0, 30),
+        quantityPerChild:
+          typeof item.quantityPerChild === 'number' &&
+          Number.isFinite(item.quantityPerChild)
+            ? Math.max(0, Math.min(999, Math.round(item.quantityPerChild)))
+            : 0,
+        brand: String(item.brand || '').slice(0, 120),
+        unitPrice:
+          typeof item.unitPrice === 'number' && Number.isFinite(item.unitPrice)
+            ? Math.max(0, Math.round(item.unitPrice * 100) / 100)
+            : 0,
+      };
+      if (typeof item.custom === 'boolean') {
+        clean.custom = item.custom;
+      }
+      if (typeof item.pinned === 'boolean') {
+        clean.pinned = item.pinned;
+      }
+      if (typeof item.notes === 'string' && item.notes.length > 0) {
+        clean.notes = item.notes.slice(0, 300);
+      }
+      return clean;
+    };
+
+    const boundedLists = state.lists.slice(0, 25).map((l) => {
+      const cleanList: GradeList = {
+        id: l.id,
+        levelKey: l.levelKey,
+        levelLabel:
+          l.levelLabel.trim().slice(0, 120) ||
+          GRADE_LEVEL_META[l.levelKey]?.shortName ||
+          'Lista Escolar',
+        peopleCount:
+          typeof l.peopleCount === 'number' && Number.isFinite(l.peopleCount)
+            ? Math.max(1, Math.min(999, Math.round(l.peopleCount)))
+            : 1,
+        items: l.items.slice(0, 500).map(sanitizeItemForFirestore),
+      };
+      if (Array.isArray(l.dismissedAdminIds) && l.dismissedAdminIds.length > 0) {
+        cleanList.dismissedAdminIds = l.dismissedAdminIds.filter(
+          (x): x is string => typeof x === 'string' && x.length > 0
+        );
+      }
+      return cleanList;
+    });
 
     const payloadState: PersistedState = {
-      activeListId: state.activeListId || boundedLists[0]?.id || 'default',
       lists: boundedLists,
+      activeListId: state.activeListId || boundedLists[0]?.id || 'default',
       discountConfig: state.discountConfig,
     };
     const payloadJson = JSON.stringify(payloadState);
@@ -808,24 +958,32 @@ export default function App() {
     }
 
     syncTimerRef.current = window.setTimeout(() => {
-      lastSyncedWorkspaceJsonRef.current = payloadJson;
       if (!isSharedAdminWorkspace) {
         userWorkspaceRef.current = payloadState;
       }
       const writePromise = isSharedAdminWorkspace
-        ? setDoc(doc(db, 'shared_workspaces', 'coletiva'), {
-            id: 'coletiva',
-            updatedBy: firebaseUser.uid,
-            ...payloadState,
-            updatedAt: serverTimestamp(),
-          })
-        : setDoc(doc(db, 'workspaces', firebaseUser.uid), {
-            ownerId: firebaseUser.uid,
-            ...payloadState,
-            updatedAt: serverTimestamp(),
-          });
+        ? withTimeout(
+            liteSetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva'), {
+              id: 'coletiva',
+              updatedBy: firebaseUser.uid,
+              ...payloadState,
+              updatedAt: liteServerTimestamp(),
+            }),
+            10000
+          )
+        : withTimeout(
+            liteSetDoc(liteDoc(liteDb, 'workspaces', firebaseUser.uid), {
+              ownerId: firebaseUser.uid,
+              ...payloadState,
+              updatedAt: liteServerTimestamp(),
+            }),
+            10000
+          );
 
       writePromise
+        .then(() => {
+          lastSyncedWorkspaceJsonRef.current = payloadJson;
+        })
         .catch((err) => {
           console.error('Erro ao sincronizar workspace:', err);
           setAppSyncError(formatFirestoreActionError(err));
@@ -833,7 +991,7 @@ export default function App() {
         .finally(() => {
           pendingLocalSyncRef.current = false;
         });
-    }, 150);
+    }, 500);
 
     return () => {
       if (syncTimerRef.current) {
@@ -859,7 +1017,19 @@ export default function App() {
   );
 
   const handleCopySummary = async () => {
-    const text = buildShareableText(state.lists, discountPercent);
+    const isAdminCopy = Boolean(
+      userAccount &&
+        userAccount.active &&
+        (userAccount.role === 'admin_pleno' ||
+          userAccount.role === 'admin_secundario')
+    );
+    const text =
+      isAdminCopy && orders.length > 0
+        ? buildPurchaseOrderShareText(
+            buildAdminMasterPurchaseData(state.lists, orders, discountPercent),
+            discountPercent
+          )
+        : buildShareableText(state.lists, discountPercent);
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -905,7 +1075,8 @@ export default function App() {
 
   const handleChangeLevelKey = (
     listId: string,
-    levelKey: GradeLevelKey
+    levelKey: GradeLevelKey,
+    applyPreset = true
   ) => {
     if (!isSharedAdminWorkspace) return;
     setState((prev) => ({
@@ -913,10 +1084,38 @@ export default function App() {
       lists: prev.lists.map((list) => {
         if (list.id !== listId) return list;
         const nextLabel = GRADE_LEVEL_META[levelKey].shortName;
+        if (!applyPreset) {
+          return {
+            ...list,
+            levelKey,
+            levelLabel: nextLabel,
+          };
+        }
+        const existingPriceByName = new Map(
+          list.items
+            .filter((i) => i.unitPrice > 0)
+            .map((i) => [i.name.trim().toLowerCase(), i.unitPrice])
+        );
+        const predefined = buildItemsForLevel(levelKey)
+          .filter((i) => i.quantityPerChild > 0)
+          .map((i) => ({
+            ...i,
+            unitPrice:
+              existingPriceByName.get(i.name.trim().toLowerCase()) ?? i.unitPrice,
+          }));
+        const predefinedNames = new Set(
+          predefined.map((i) => i.name.trim().toLowerCase())
+        );
+        const preservedPinned = list.items.filter(
+          (i) =>
+            i.pinned === true &&
+            !predefinedNames.has(i.name.trim().toLowerCase())
+        );
         return {
           ...list,
           levelKey,
           levelLabel: nextLabel,
+          items: [...predefined, ...preservedPinned],
         };
       }),
     }));
@@ -941,11 +1140,31 @@ export default function App() {
     }));
   };
 
+  const resolveAdminManualPrice = (listId: string, itemName: string): number => {
+    const normName = itemName.trim().toLowerCase().replace(/\s+/g, ' ');
+    const templateLists = adminTemplateRef.current?.lists ?? [];
+    const targetList = templateLists.find((l) => l.id === listId);
+    const localMatch = targetList?.items.find(
+      (i) => i.name.trim().toLowerCase().replace(/\s+/g, ' ') === normName && i.unitPrice > 0
+    );
+    if (localMatch) return localMatch.unitPrice;
+    for (const tl of templateLists) {
+      const match = tl.items.find(
+        (i) => i.name.trim().toLowerCase().replace(/\s+/g, ' ') === normName && i.unitPrice > 0
+      );
+      if (match) return match.unitPrice;
+    }
+    return 0;
+  };
+
   const handleUpdateItem = (
     listId: string,
     itemId: string,
     patch: Partial<StationeryItem>
   ) => {
+    const safePatch: Partial<StationeryItem> = isSharedAdminWorkspace
+      ? patch
+      : (({ unitPrice: _ignored, ...rest }) => rest)(patch);
     setState((prev) => ({
       ...prev,
       lists: prev.lists.map((list) => {
@@ -953,30 +1172,149 @@ export default function App() {
         return {
           ...list,
           items: list.items.map((item) =>
-            item.id === itemId ? { ...item, ...patch } : item
+            item.id === itemId ? { ...item, ...safePatch } : item
           ),
         };
       }),
     }));
   };
 
+  const handleSetAdminItemPrice = (
+    levelKey: GradeLevelKey,
+    levelLabel: string,
+    item: MasterPurchaseItem,
+    unitPrice: number
+  ) => {
+    if (!isSharedAdminWorkspace) return;
+    const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+    const targetLevelNorm = norm(levelLabel);
+    const targetItemNorm = norm(item.name);
+    const cleanPrice =
+      Number.isFinite(unitPrice) && unitPrice > 0
+        ? Math.round(unitPrice * 100) / 100
+        : 0;
+
+    setState((prev) => {
+      let targetIndex = prev.lists.findIndex(
+        (l) => l.levelKey === levelKey && norm(l.levelLabel) === targetLevelNorm
+      );
+      if (targetIndex === -1) {
+        targetIndex = prev.lists.findIndex((l) => l.levelKey === levelKey);
+      }
+      if (targetIndex === -1) {
+        targetIndex = 0;
+      }
+
+      return {
+        ...prev,
+        lists: prev.lists.map((list, idx) => {
+          const hasMatchingItem = list.items.some(
+            (it) => norm(it.name) === targetItemNorm
+          );
+          if (idx !== targetIndex && !hasMatchingItem) {
+            return list;
+          }
+          if (hasMatchingItem) {
+            return {
+              ...list,
+              items: list.items.map((it) =>
+                norm(it.name) === targetItemNorm
+                  ? { ...it, unitPrice: cleanPrice }
+                  : it
+              ),
+            };
+          }
+          const newPriceRefItem: StationeryItem = {
+            id: `price-ref-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: item.name,
+            category: 'organizacao',
+            unitLabel: item.unitLabel || 'un',
+            quantityPerChild: 0,
+            brand: item.brand === 'Sem marca' ? '' : item.brand,
+            unitPrice: cleanPrice,
+            custom: true,
+          };
+          return {
+            ...list,
+            items: [...list.items, newPriceRefItem].sort((a, b) =>
+              compareItemNamesAlpha(a.name, b.name)
+            ),
+          };
+        }),
+      };
+    });
+  };
+
   const handleAddCustomItem = (
     listId: string,
-    item: Omit<StationeryItem, 'id' | 'custom'>
+    item: Omit<StationeryItem, 'id' | 'custom'>,
+    options?: { position?: 'start' | 'end' | string; allLevels?: boolean }
   ) => {
-    const newItem: StationeryItem = {
-      ...item,
-      id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      custom: true,
+    const baseTs = Date.now();
+    const normName = item.name.trim().toLowerCase();
+    const position = options?.position ?? 'end';
+
+    const insertIntoList = (
+      currentItems: StationeryItem[],
+      newItem: StationeryItem
+    ): StationeryItem[] => {
+      if (position === 'start') {
+        return [newItem, ...currentItems];
+      }
+      if (position && position !== 'end') {
+        const afterIdx = currentItems.findIndex((i) => i.id === position);
+        if (afterIdx !== -1) {
+          const copy = [...currentItems];
+          copy.splice(afterIdx + 1, 0, newItem);
+          return copy;
+        }
+      }
+      return [...currentItems, newItem];
     };
+
     setState((prev) => ({
       ...prev,
-      lists: prev.lists.map((list) => {
-        if (list.id !== listId) return list;
-        const nextItems = [...list.items, newItem].sort((a, b) =>
-          compareItemNamesAlpha(a.name, b.name)
-        );
-        return { ...list, items: nextItems };
+      lists: prev.lists.map((list, idx) => {
+        const isTarget = list.id === listId;
+        if (!isTarget && !options?.allLevels) return list;
+
+        if (!isTarget && options?.allLevels) {
+          const alreadyHas = list.items.some(
+            (i) => i.name.trim().toLowerCase() === normName
+          );
+          if (alreadyHas) {
+            if (!item.pinned) return list;
+            return {
+              ...list,
+              items: list.items.map((i) =>
+                i.name.trim().toLowerCase() === normName
+                  ? { ...i, pinned: true }
+                  : i
+              ),
+            };
+          }
+        }
+
+        const newItem: StationeryItem = {
+          ...item,
+          unitPrice: isSharedAdminWorkspace
+            ? item.unitPrice
+            : resolveAdminManualPrice(list.id, item.name),
+          id: `custom-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          custom: true,
+        };
+
+        return {
+          ...list,
+          items: insertIntoList(list.items, newItem),
+          ...(list.dismissedAdminIds
+            ? {
+                dismissedAdminIds: list.dismissedAdminIds.filter(
+                  (d) => d !== `name:${normName}`
+                ),
+              }
+            : {}),
+        };
       }),
     }));
   };
@@ -989,6 +1327,9 @@ export default function App() {
     const baseTs = Date.now();
     const created: StationeryItem[] = items.map((item, idx) => ({
       ...item,
+      unitPrice: isSharedAdminWorkspace
+        ? item.unitPrice
+        : resolveAdminManualPrice(listId, item.name),
       id: `custom-${baseTs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
       custom: true,
     }));
@@ -996,9 +1337,27 @@ export default function App() {
       ...prev,
       lists: prev.lists.map((list) => {
         if (list.id !== listId) return list;
-        const nextItems = [...list.items, ...created].sort((a, b) =>
-          compareItemNamesAlpha(a.name, b.name)
-        );
+        return { ...list, items: [...list.items, ...created] };
+      }),
+    }));
+  };
+
+  const handleMoveItem = (
+    listId: string,
+    itemId: string,
+    direction: 'up' | 'down'
+  ) => {
+    setState((prev) => ({
+      ...prev,
+      lists: prev.lists.map((list) => {
+        if (list.id !== listId) return list;
+        const idx = list.items.findIndex((i) => i.id === itemId);
+        if (idx === -1) return list;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= list.items.length) return list;
+        const nextItems = [...list.items];
+        const [moved] = nextItems.splice(idx, 1);
+        nextItems.splice(targetIdx, 0, moved);
         return { ...list, items: nextItems };
       }),
     }));
@@ -1007,11 +1366,26 @@ export default function App() {
   const handleDeleteItem = (listId: string, itemId: string) => {
     setState((prev) => ({
       ...prev,
-      lists: prev.lists.map((list) =>
-        list.id === listId
-          ? { ...list, items: list.items.filter((i) => i.id !== itemId) }
-          : list
-      ),
+      lists: prev.lists.map((list) => {
+        if (list.id !== listId) return list;
+        const target = list.items.find((i) => i.id === itemId);
+        const nextItems = list.items.filter((i) => i.id !== itemId);
+        if (isSharedAdminWorkspace || !target) {
+          return { ...list, items: nextItems };
+        }
+        const normKey = `name:${target.name.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+        const prevDismissed = Array.isArray(list.dismissedAdminIds)
+          ? list.dismissedAdminIds
+          : [];
+        const nextDismissed = Array.from(
+          new Set([...prevDismissed, target.id, normKey])
+        ).slice(-500);
+        return {
+          ...list,
+          items: nextItems,
+          dismissedAdminIds: nextDismissed,
+        };
+      }),
     }));
   };
 
@@ -1029,12 +1403,10 @@ export default function App() {
         const toAppend = suggested.filter(
           (i) => !existingNames.has(i.name.trim().toLowerCase())
         );
-        const merged = [...list.items, ...toAppend].sort((a, b) =>
-          compareItemNamesAlpha(a.name, b.name)
-        );
         return {
           ...list,
-          items: merged,
+          items: [...list.items, ...toAppend],
+          ...(list.dismissedAdminIds ? { dismissedAdminIds: [] } : {}),
         };
       }),
     }));
@@ -1043,9 +1415,38 @@ export default function App() {
   const handleClearList = (listId: string) => {
     setState((prev) => ({
       ...prev,
-      lists: prev.lists.map((list) =>
-        list.id === listId ? { ...list, items: [] } : list
-      ),
+      lists: prev.lists.map((list) => {
+        if (list.id !== listId) return list;
+        const pinnedItems = list.items.filter((i) => i.pinned === true);
+        return { ...list, items: pinnedItems };
+      }),
+    }));
+  };
+
+  const handleDeleteBuiltList = (listId: string) => {
+    setState((prev) => ({
+      ...prev,
+      lists: prev.lists.map((list) => {
+        if (list.id !== listId) return list;
+        if (isSharedAdminWorkspace) {
+          return { ...list, items: [] };
+        }
+        const prevDismissed = Array.isArray(list.dismissedAdminIds)
+          ? list.dismissedAdminIds
+          : [];
+        const newDismissals = list.items.flatMap((it) => [
+          it.id,
+          `name:${it.name.trim().toLowerCase().replace(/\s+/g, ' ')}`,
+        ]);
+        const nextDismissed = Array.from(
+          new Set([...prevDismissed, ...newDismissals])
+        ).slice(-500);
+        return {
+          ...list,
+          items: [],
+          dismissedAdminIds: nextDismissed,
+        };
+      }),
     }));
   };
 
@@ -1143,7 +1544,7 @@ export default function App() {
                 setSyncDone(false);
                 try {
                   const userSnap = await withTimeout(
-                    getDocFromServer(doc(db, 'users', firebaseUser.uid)),
+                    liteGetDoc(liteDoc(liteDb, 'users', firebaseUser.uid)),
                     8000
                   ).catch(() => null);
                   const latestAccount = userSnap?.exists()
@@ -1160,7 +1561,7 @@ export default function App() {
 
                   if (adminScope) {
                     const wsSnap = await withTimeout(
-                      getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
+                      liteGetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva')),
                       8000,
                       'Tempo esgotado ao sincronizar a lista compartilhada.'
                     );
@@ -1179,8 +1580,8 @@ export default function App() {
                   } else {
                     const [sharedSnap, personalSnap] = await withTimeout(
                       Promise.all([
-                        getDocFromServer(doc(db, 'shared_workspaces', 'coletiva')),
-                        getDocFromServer(doc(db, 'workspaces', firebaseUser.uid)),
+                        liteGetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva')),
+                        liteGetDoc(liteDoc(liteDb, 'workspaces', firebaseUser.uid)),
                       ]),
                       8000,
                       'Tempo esgotado ao sincronizar suas listas com o servidor.'
@@ -1220,14 +1621,14 @@ export default function App() {
                     setState(merged);
                   }
 
-                  const ordersQuery = adminScope
-                    ? query(collection(db, 'orders'))
-                    : query(
-                        collection(db, 'orders'),
-                        where('ownerId', '==', firebaseUser.uid)
+                  const liteOrdersQ = adminScope
+                    ? liteQuery(liteCollection(liteDb, 'orders'))
+                    : liteQuery(
+                        liteCollection(liteDb, 'orders'),
+                        liteWhere('ownerId', '==', firebaseUser.uid)
                       );
                   const ordersSnap = await withTimeout(
-                    getDocsFromServer(ordersQuery),
+                    liteGetDocs(liteOrdersQ),
                     8000,
                     'Tempo esgotado ao buscar pedidos no servidor.'
                   );
@@ -1364,6 +1765,7 @@ export default function App() {
               discountPercent={discountPercent}
               discountConfig={state.discountConfig}
               isAdmin={isAdminUser}
+              orders={isAdminUser ? orders : undefined}
               onSelectList={(id) =>
                 setState((prev) => ({ ...prev, activeListId: id }))
               }
@@ -1375,33 +1777,109 @@ export default function App() {
               onOpenDiscounts={isAdminUser ? () => setActiveTab('discounts') : undefined}
             />
 
+            {isAdminUser && (
+              <AdminLiveMasterListsPanel
+                lists={state.lists}
+                activeList={activeList}
+                orders={orders}
+                discountPercent={discountPercent}
+                onSelectList={(id) =>
+                  setState((prev) => ({ ...prev, activeListId: id }))
+                }
+                onSetAdminItemPrice={handleSetAdminItemPrice}
+                onDeleteAssembledLevel={async (levelKey, levelLabel) => {
+                  const res = await deleteAssembledLevelFromOrders({
+                    currentUser: effectiveAccount,
+                    orders,
+                    levelKey,
+                    levelLabel,
+                    discountPercent,
+                  });
+                  if (res.ok) {
+                    const liteOrdersQ = liteQuery(liteCollection(liteDb, 'orders'));
+                    await withTimeout(liteGetDocs(liteOrdersQ), 6000)
+                      .then((snap) => {
+                        const rows = sortOrdersByCreatedDesc(
+                          snap.docs.map((d) => d.data() as SpreadsheetOrder)
+                        );
+                        lastOrdersSignatureRef.current = getOrdersSignature(rows);
+                        setOrders(rows);
+                      })
+                      .catch(() => {});
+                  }
+                  return res;
+                }}
+                onEmitPurchaseOrder={() => setActiveTab('consolidated')}
+              />
+            )}
+
             <StationeryTable
               list={activeList}
               allLists={state.lists}
               orders={orders}
               discountPercent={discountPercent}
+              isAdmin={isAdminUser}
+              userKey={effectiveAccount.uid}
               onUpdateItem={handleUpdateItem}
               onAddCustomItem={handleAddCustomItem}
               onAddMultipleItems={handleAddMultipleItems}
+              onMoveItem={handleMoveItem}
               onDeleteItem={handleDeleteItem}
               onLoadLevelSuggestions={handleLoadLevelSuggestions}
               onClearList={handleClearList}
-              onSendOrderToSpreadsheet={(): Promise<SendOrderResult> =>
-                sendListToOrdersDatabase({
+              onDeleteBuiltList={handleDeleteBuiltList}
+              onSendOrderToSpreadsheet={async (): Promise<SendOrderResult> => {
+                const res = await sendListToOrdersDatabase({
                   currentUser: effectiveAccount,
                   activeList,
                   discountPercent,
                   orders,
-                })
-              }
-              onSendAllOrdersToSpreadsheet={(): Promise<SendOrderResult> =>
-                sendAllFilledListsToOrdersDatabase({
+                });
+                if (res.ok) {
+                  const liteOrdersQ = isAdminUser
+                    ? liteQuery(liteCollection(liteDb, 'orders'))
+                    : liteQuery(
+                        liteCollection(liteDb, 'orders'),
+                        liteWhere('ownerId', '==', firebaseUser.uid)
+                      );
+                  withTimeout(liteGetDocs(liteOrdersQ), 6000)
+                    .then((snap) => {
+                      const rows = sortOrdersByCreatedDesc(
+                        snap.docs.map((d) => d.data() as SpreadsheetOrder)
+                      );
+                      lastOrdersSignatureRef.current = getOrdersSignature(rows);
+                      setOrders(rows);
+                    })
+                    .catch(() => {});
+                }
+                return res;
+              }}
+              onSendAllOrdersToSpreadsheet={async (): Promise<SendOrderResult> => {
+                const res = await sendAllFilledListsToOrdersDatabase({
                   currentUser: effectiveAccount,
                   lists: state.lists,
                   discountPercent,
                   orders,
-                })
-              }
+                });
+                if (res.ok) {
+                  const liteOrdersQ = isAdminUser
+                    ? liteQuery(liteCollection(liteDb, 'orders'))
+                    : liteQuery(
+                        liteCollection(liteDb, 'orders'),
+                        liteWhere('ownerId', '==', firebaseUser.uid)
+                      );
+                  withTimeout(liteGetDocs(liteOrdersQ), 6000)
+                    .then((snap) => {
+                      const rows = sortOrdersByCreatedDesc(
+                        snap.docs.map((d) => d.data() as SpreadsheetOrder)
+                      );
+                      lastOrdersSignatureRef.current = getOrdersSignature(rows);
+                      setOrders(rows);
+                    })
+                    .catch(() => {});
+                }
+                return res;
+              }}
               onOpenSpreadsheet={() => setActiveTab('database')}
             />
           </>
@@ -1451,6 +1929,23 @@ export default function App() {
                 orders,
               })
             }
+            onOrdersChanged={() => {
+              const liteOrdersQ = isAdminUser
+                ? liteQuery(liteCollection(liteDb, 'orders'))
+                : liteQuery(
+                    liteCollection(liteDb, 'orders'),
+                    liteWhere('ownerId', '==', firebaseUser.uid)
+                  );
+              withTimeout(liteGetDocs(liteOrdersQ), 6000)
+                .then((snap) => {
+                  const rows = sortOrdersByCreatedDesc(
+                    snap.docs.map((d) => d.data() as SpreadsheetOrder)
+                  );
+                  lastOrdersSignatureRef.current = getOrdersSignature(rows);
+                  setOrders(rows);
+                })
+                .catch(() => {});
+            }}
           />
         )}
 

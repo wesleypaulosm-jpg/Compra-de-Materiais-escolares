@@ -1,10 +1,12 @@
 import { compareItemNamesAlpha, GRADE_LEVEL_META } from '../data/catalog';
 import {
   GradeLevelKey,
+  GradeList,
   OrderLevelEntry,
   OrderLevelItem,
   SpreadsheetOrder,
 } from '../types/stationery';
+import { formatBRL, formatNumber } from './calculations';
 
 export interface ParsedSummaryItem {
   quantity: number;
@@ -157,6 +159,15 @@ export function extractOrderLevelEntries(order: SpreadsheetOrder): OrderLevelEnt
         items,
       };
     });
+  }
+
+  if (
+    Array.isArray(order.levels) &&
+    order.levels.length === 0 &&
+    (order.unitsCount || 0) === 0 &&
+    !(order.itemsSummary || '').trim()
+  ) {
+    return [];
   }
 
   // Fallback for legacy single-level orders without structured `levels` array
@@ -498,4 +509,496 @@ export function aggregateAllOrderItems(
       ),
     }))
     .sort((a, b) => compareItemNamesAlpha(a.name, b.name));
+}
+
+export interface MasterPurchaseItem {
+  key: string;
+  name: string;
+  brand: string;
+  unitLabel: string;
+  totalQuantity: number;
+  unitPriceBase: number;
+  unitPriceFinal: number;
+  totalBasePrice: number;
+  totalFinalPrice: number;
+  contributors: { ownerName: string; quantity: number }[];
+  levelsBreakdown: { levelLabel: string; quantity: number }[];
+}
+
+export interface MasterPurchaseContributor {
+  ownerId: string;
+  ownerName: string;
+  peopleCount: number;
+  unitsCount: number;
+  finalTotalPrice: number;
+  status: string;
+}
+
+export interface MasterPurchaseLevel {
+  groupKey: string;
+  linkedListId?: string;
+  levelKey: GradeLevelKey;
+  levelLabel: string;
+  levelMetaName: string;
+  usersCount: number;
+  peopleCount: number;
+  unitsCount: number;
+  totalBasePrice: number;
+  totalFinalPrice: number;
+  items: MasterPurchaseItem[];
+  contributors: MasterPurchaseContributor[];
+}
+
+export interface MasterPurchaseData {
+  levels: MasterPurchaseLevel[];
+  consolidatedItems: MasterPurchaseItem[];
+  totalUsers: number;
+  totalPeople: number;
+  totalUnits: number;
+  totalBasePrice: number;
+  totalFinalPrice: number;
+  totalSavings: number;
+}
+
+export function buildAdminMasterPurchaseData(
+  adminLists: GradeList[],
+  orders: SpreadsheetOrder[],
+  discountPercent: number
+): MasterPurchaseData {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ');
+  const multiplier = 1 - Math.min(90, Math.max(0, discountPercent)) / 100;
+
+  // Manual unit prices defined strictly by the administrator in adminLists
+  const adminPriceByLevelAndName = new Map<string, number>();
+  const adminPriceByName = new Map<string, number>();
+  for (const list of adminLists) {
+    const safeKey = safeLevelKey(list.levelKey);
+    const cleanLabel =
+      list.levelLabel.trim() ||
+      GRADE_LEVEL_META[safeKey]?.shortName ||
+      'Lista Escolar';
+    const lvlKey = `${safeKey}__${norm(cleanLabel)}`;
+    for (const item of list.items) {
+      if (item.unitPrice > 0) {
+        const itemNameKey = norm(item.name);
+        adminPriceByLevelAndName.set(`${lvlKey}__${itemNameKey}`, item.unitPrice);
+        if (!adminPriceByName.has(itemNameKey)) {
+          adminPriceByName.set(itemNameKey, item.unitPrice);
+        }
+      }
+    }
+  }
+
+  const levelBuckets = new Map<
+    string,
+    {
+      groupKey: string;
+      linkedListId?: string;
+      levelKey: GradeLevelKey;
+      levelLabel: string;
+      userIds: Set<string>;
+      peopleCount: number;
+      unitsCount: number;
+      submittedFinalSum: number;
+      itemsMap: Map<
+        string,
+        {
+          key: string;
+          name: string;
+          brand: string;
+          unitLabel: string;
+          totalQuantity: number;
+          priceAccumulator: number;
+          pricedQty: number;
+          fallbackUnitPrice: number;
+          byOwner: Map<string, number>;
+        }
+      >;
+      contributorsMap: Map<string, MasterPurchaseContributor>;
+    }
+  >();
+
+  // Seed buckets with all levels configured by the admin so empty levels remain visible
+  for (const list of adminLists) {
+    const safeKey = safeLevelKey(list.levelKey);
+    const cleanLabel =
+      list.levelLabel.trim() ||
+      GRADE_LEVEL_META[safeKey]?.shortName ||
+      'Lista Escolar';
+    const groupKey = `${safeKey}__${norm(cleanLabel)}`;
+    if (!levelBuckets.has(groupKey)) {
+      levelBuckets.set(groupKey, {
+        groupKey,
+        linkedListId: list.id,
+        levelKey: safeKey,
+        levelLabel: cleanLabel,
+        userIds: new Set<string>(),
+        peopleCount: 0,
+        unitsCount: 0,
+        submittedFinalSum: 0,
+        itemsMap: new Map(),
+        contributorsMap: new Map(),
+      });
+    }
+  }
+
+  const globalUserIds = new Set<string>();
+
+  for (const order of orders) {
+    const ownerKey = order.ownerId || order.ownerEmail || order.ownerName;
+    const ownerName = order.ownerName || 'Participante';
+    globalUserIds.add(ownerKey);
+
+    const entries = extractOrderLevelEntries(order);
+    for (const entry of entries) {
+      const safeKey = safeLevelKey(entry.levelKey);
+      const cleanLabel =
+        entry.levelLabel.trim() ||
+        GRADE_LEVEL_META[safeKey]?.shortName ||
+        'Lista Escolar';
+      const groupKey = `${safeKey}__${norm(cleanLabel)}`;
+
+      let bucket = levelBuckets.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          groupKey,
+          levelKey: safeKey,
+          levelLabel: cleanLabel,
+          userIds: new Set<string>(),
+          peopleCount: 0,
+          unitsCount: 0,
+          submittedFinalSum: 0,
+          itemsMap: new Map(),
+          contributorsMap: new Map(),
+        };
+        levelBuckets.set(groupKey, bucket);
+      }
+
+      bucket.userIds.add(ownerKey);
+      bucket.peopleCount += entry.peopleCount;
+      const entryUnits =
+        entry.items.length > 0
+          ? entry.items.reduce((acc, it) => acc + it.totalQuantity, 0)
+          : entry.unitsCount;
+      bucket.unitsCount += entryUnits;
+      bucket.submittedFinalSum += entry.finalTotalPrice;
+
+      const prevContrib = bucket.contributorsMap.get(ownerKey);
+      if (prevContrib) {
+        prevContrib.peopleCount += entry.peopleCount;
+        prevContrib.unitsCount += entryUnits;
+        prevContrib.finalTotalPrice += entry.finalTotalPrice;
+      } else {
+        bucket.contributorsMap.set(ownerKey, {
+          ownerId: order.ownerId,
+          ownerName,
+          peopleCount: entry.peopleCount,
+          unitsCount: entryUnits,
+          finalTotalPrice: entry.finalTotalPrice,
+          status: order.status,
+        });
+      }
+
+      for (const item of entry.items) {
+        const cleanBrand = (item.brand || 'Sem marca').trim();
+        const itemKey = `${norm(item.name)}__${norm(cleanBrand)}__${norm(
+          item.unitLabel || 'un'
+        )}`;
+        const itemNameNorm = norm(item.name);
+        const effectiveUnitPrice =
+          adminPriceByLevelAndName.get(`${groupKey}__${itemNameNorm}`) ??
+          adminPriceByName.get(itemNameNorm) ??
+          0;
+
+        let itemBucket = bucket.itemsMap.get(itemKey);
+        if (!itemBucket) {
+          itemBucket = {
+            key: itemKey,
+            name: item.name,
+            brand: cleanBrand,
+            unitLabel: item.unitLabel || 'un',
+            totalQuantity: 0,
+            priceAccumulator: 0,
+            pricedQty: 0,
+            fallbackUnitPrice: effectiveUnitPrice,
+            byOwner: new Map<string, number>(),
+          };
+          bucket.itemsMap.set(itemKey, itemBucket);
+        }
+
+        itemBucket.totalQuantity += item.totalQuantity;
+        if (effectiveUnitPrice > 0) {
+          itemBucket.priceAccumulator += effectiveUnitPrice * item.totalQuantity;
+          itemBucket.pricedQty += item.totalQuantity;
+          itemBucket.fallbackUnitPrice = effectiveUnitPrice;
+        }
+        itemBucket.byOwner.set(
+          ownerName,
+          (itemBucket.byOwner.get(ownerName) ?? 0) + item.totalQuantity
+        );
+      }
+    }
+  }
+
+  const globalItemsMap = new Map<
+    string,
+    {
+      key: string;
+      name: string;
+      brand: string;
+      unitLabel: string;
+      totalQuantity: number;
+      priceAccumulator: number;
+      pricedQty: number;
+      fallbackUnitPrice: number;
+      byOwner: Map<string, number>;
+      byLevel: Map<string, number>;
+    }
+  >();
+
+  const levels: MasterPurchaseLevel[] = [];
+
+  for (const bucket of levelBuckets.values()) {
+    const levelItems: MasterPurchaseItem[] = [];
+    let levelBaseTotal = 0;
+
+    for (const ib of bucket.itemsMap.values()) {
+      const unitPriceBase =
+        ib.pricedQty > 0
+          ? ib.priceAccumulator / ib.pricedQty
+          : ib.fallbackUnitPrice;
+      const unitPriceFinal = unitPriceBase * multiplier;
+      const itemBase = ib.totalQuantity * unitPriceBase;
+      const itemFinal = ib.totalQuantity * unitPriceFinal;
+      levelBaseTotal += itemBase;
+
+      const contributors = Array.from(ib.byOwner.entries())
+        .map(([ownerName, quantity]) => ({ ownerName, quantity }))
+        .sort((a, b) =>
+          a.ownerName.localeCompare(b.ownerName, 'pt-BR', { sensitivity: 'base' })
+        );
+
+      levelItems.push({
+        key: ib.key,
+        name: ib.name,
+        brand: ib.brand,
+        unitLabel: ib.unitLabel,
+        totalQuantity: ib.totalQuantity,
+        unitPriceBase,
+        unitPriceFinal,
+        totalBasePrice: itemBase,
+        totalFinalPrice: itemFinal,
+        contributors,
+        levelsBreakdown: [
+          { levelLabel: bucket.levelLabel, quantity: ib.totalQuantity },
+        ],
+      });
+
+      // Accumulate into global consolidated purchase items across all levels
+      let g = globalItemsMap.get(ib.key);
+      if (!g) {
+        g = {
+          key: ib.key,
+          name: ib.name,
+          brand: ib.brand,
+          unitLabel: ib.unitLabel,
+          totalQuantity: 0,
+          priceAccumulator: 0,
+          pricedQty: 0,
+          fallbackUnitPrice: unitPriceBase,
+          byOwner: new Map<string, number>(),
+          byLevel: new Map<string, number>(),
+        };
+        globalItemsMap.set(ib.key, g);
+      }
+      g.totalQuantity += ib.totalQuantity;
+      if (unitPriceBase > 0) {
+        g.priceAccumulator += unitPriceBase * ib.totalQuantity;
+        g.pricedQty += ib.totalQuantity;
+        g.fallbackUnitPrice = unitPriceBase;
+      }
+      for (const [ownerName, qty] of ib.byOwner.entries()) {
+        g.byOwner.set(ownerName, (g.byOwner.get(ownerName) ?? 0) + qty);
+      }
+      g.byLevel.set(
+        bucket.levelLabel,
+        (g.byLevel.get(bucket.levelLabel) ?? 0) + ib.totalQuantity
+      );
+    }
+
+    levelItems.sort((a, b) => compareItemNamesAlpha(a.name, b.name));
+
+    const totalBasePrice = levelBaseTotal;
+    const totalFinalPrice = levelBaseTotal * multiplier;
+
+    levels.push({
+      groupKey: bucket.groupKey,
+      linkedListId: bucket.linkedListId,
+      levelKey: bucket.levelKey,
+      levelLabel: bucket.levelLabel,
+      levelMetaName:
+        GRADE_LEVEL_META[bucket.levelKey]?.shortName || bucket.levelKey,
+      usersCount: bucket.userIds.size,
+      peopleCount: bucket.peopleCount,
+      unitsCount: bucket.unitsCount,
+      totalBasePrice,
+      totalFinalPrice,
+      items: levelItems,
+      contributors: Array.from(bucket.contributorsMap.values()).sort((a, b) =>
+        a.ownerName.localeCompare(b.ownerName, 'pt-BR', { sensitivity: 'base' })
+      ),
+    });
+  }
+
+  levels.sort((a, b) => {
+    const rankDiff = levelRank(a.levelKey) - levelRank(b.levelKey);
+    if (rankDiff !== 0) return rankDiff;
+    return a.levelLabel.localeCompare(b.levelLabel, 'pt-BR', {
+      sensitivity: 'base',
+      numeric: true,
+    });
+  });
+
+  const consolidatedItems: MasterPurchaseItem[] = Array.from(
+    globalItemsMap.values()
+  )
+    .map((g) => {
+      const unitPriceBase =
+        g.pricedQty > 0
+          ? g.priceAccumulator / g.pricedQty
+          : g.fallbackUnitPrice;
+      const unitPriceFinal = unitPriceBase * multiplier;
+      const totalBasePrice = g.totalQuantity * unitPriceBase;
+      const totalFinalPrice = g.totalQuantity * unitPriceFinal;
+
+      return {
+        key: g.key,
+        name: g.name,
+        brand: g.brand,
+        unitLabel: g.unitLabel,
+        totalQuantity: g.totalQuantity,
+        unitPriceBase,
+        unitPriceFinal,
+        totalBasePrice,
+        totalFinalPrice,
+        contributors: Array.from(g.byOwner.entries())
+          .map(([ownerName, quantity]) => ({ ownerName, quantity }))
+          .sort((a, b) =>
+            a.ownerName.localeCompare(b.ownerName, 'pt-BR', {
+              sensitivity: 'base',
+            })
+          ),
+        levelsBreakdown: Array.from(g.byLevel.entries()).map(
+          ([levelLabel, quantity]) => ({ levelLabel, quantity })
+        ),
+      };
+    })
+    .sort((a, b) => compareItemNamesAlpha(a.name, b.name));
+
+  const totalPeople = levels.reduce((acc, l) => acc + l.peopleCount, 0);
+  const totalUnits = levels.reduce((acc, l) => acc + l.unitsCount, 0);
+  const totalBasePrice = levels.reduce((acc, l) => acc + l.totalBasePrice, 0);
+  const totalFinalPrice = levels.reduce((acc, l) => acc + l.totalFinalPrice, 0);
+
+  return {
+    levels,
+    consolidatedItems,
+    totalUsers: globalUserIds.size,
+    totalPeople,
+    totalUnits,
+    totalBasePrice,
+    totalFinalPrice,
+    totalSavings: Math.max(0, totalBasePrice - totalFinalPrice),
+  };
+}
+
+export function buildPurchaseOrderShareText(
+  masterData: MasterPurchaseData,
+  discountPercent: number
+): string {
+  const activeLevels = masterData.levels.filter(
+    (l) => l.usersCount > 0 || l.unitsCount > 0
+  );
+  const lines: string[] = [
+    'PEDIDO DE COMPRAS COLETIVO — LISTA PRINCIPAL',
+    `Participantes que enviaram pedido: ${masterData.totalUsers}`,
+    `Total de crianças/pessoas agrupadas: ${masterData.totalPeople}`,
+    `Desconto coletivo aplicado: ${discountPercent}%`,
+    `Total de unidades físicas: ${formatNumber(masterData.totalUnits)}`,
+    '',
+    'RESUMO POR NÍVEL ESCOLAR:',
+  ];
+
+  for (const lvl of activeLevels) {
+    lines.push(
+      `• ${lvl.levelLabel} (${lvl.usersCount} ${
+        lvl.usersCount === 1 ? 'participante' : 'participantes'
+      } · ${lvl.peopleCount} ${
+        lvl.peopleCount === 1 ? 'pessoa' : 'pessoas'
+      } · ${formatNumber(lvl.unitsCount)} un): ${formatBRL(lvl.totalFinalPrice)}`
+    );
+  }
+
+  lines.push('', 'ITENS CONSOLIDADOS PARA ORÇAMENTO / COMPRA:');
+  for (const item of masterData.consolidatedItems) {
+    lines.push(
+      `- ${formatNumber(item.totalQuantity)} ${item.unitLabel} | ${item.name} (${
+        item.brand
+      }) | Unit: ${formatBRL(item.unitPriceFinal)} | Subtotal: ${formatBRL(
+        item.totalFinalPrice
+      )}`
+    );
+  }
+
+  lines.push(
+    '',
+    `Valor sem desconto: ${formatBRL(masterData.totalBasePrice)}`,
+    `Economia total do grupo: ${formatBRL(masterData.totalSavings)}`,
+    `VALOR FINAL DO PEDIDO DE COMPRAS: ${formatBRL(masterData.totalFinalPrice)}`
+  );
+
+  return lines.join('\n');
+}
+
+export function buildPurchaseOrderCSV(masterData: MasterPurchaseData): string {
+  const headers = [
+    'Item',
+    'Marca',
+    'Unidade',
+    'Quantidade Total',
+    'Preço Unitário Base (R$)',
+    'Preço Unitário c/ Desconto (R$)',
+    'Valor Total Item (R$)',
+    'Níveis',
+    'Participantes',
+  ];
+
+  const escape = (val: string | number) => {
+    const str = String(val).replace(/"/g, '""');
+    return `"${str}"`;
+  };
+
+  const rows = masterData.consolidatedItems.map((row) => [
+    escape(row.name),
+    escape(row.brand),
+    escape(row.unitLabel),
+    row.totalQuantity,
+    row.unitPriceBase.toFixed(2).replace('.', ','),
+    row.unitPriceFinal.toFixed(2).replace('.', ','),
+    row.totalFinalPrice.toFixed(2).replace('.', ','),
+    escape(
+      row.levelsBreakdown
+        .map((l) => `${l.levelLabel} (${l.quantity})`)
+        .join('; ')
+    ),
+    escape(
+      row.contributors
+        .map((c) => `${c.ownerName} (${c.quantity})`)
+        .join('; ')
+    ),
+  ]);
+
+  return [headers.map(escape).join(';'), ...rows.map((r) => r.join(';'))].join(
+    '\n'
+  );
 }

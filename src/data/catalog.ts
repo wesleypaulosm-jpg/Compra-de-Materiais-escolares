@@ -475,6 +475,15 @@ const RAW_CATALOG: BaseCatalogItem[] = [
     defaultPrice: 5.9,
     presets: { infantil: 1, fund1: 1, fund2: 1, medio: 0, personalizado: 0 },
   },
+  {
+    id: 'folha-eva',
+    name: 'Folha de EVA',
+    category: 'artes',
+    unitLabel: 'fl',
+    defaultBrand: 'EVA',
+    defaultPrice: 0,
+    presets: { infantil: 2, fund1: 1, fund2: 0, medio: 0, personalizado: 1 },
+  },
 
   // 4. Corte, Cola e Geometria
   {
@@ -632,7 +641,7 @@ export function buildItemsForLevel(levelKey: GradeLevelKey): StationeryItem[] {
     unitLabel: item.unitLabel,
     quantityPerChild: item.presets[levelKey],
     brand: item.defaultBrand,
-    unitPrice: item.defaultPrice,
+    unitPrice: 0,
     custom: false,
   }));
 }

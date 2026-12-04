@@ -10,6 +10,7 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
+import { getFirestore as getLiteFirestore } from 'firebase/firestore/lite';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const SUPER_ADMIN_EMAIL = 'wesleypaulosm@gmail.com';
@@ -20,6 +21,7 @@ export const db = initializeFirestore(
   { experimentalAutoDetectLongPolling: true },
   firebaseConfig.firestoreDatabaseId
 );
+export const liteDb = getLiteFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = initializeAuth(app, {
   persistence: browserSessionPersistence,
   popupRedirectResolver: browserPopupRedirectResolver,
