@@ -1992,6 +1992,134 @@ function buildApiRouter(): express.Router {
     }
   );
 
+  router.delete(
+    '/supabase/users/:uid',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      const verified = req.verifiedUser!;
+      const accResult = await resolveAccountInSupabase(verified);
+      if (!accResult.ok || !accResult.account) {
+        res.status(502).json({ error: accResult.errorText || 'Erro no Supabase.' });
+        return;
+      }
+      if (!accResult.account.active || accResult.account.role !== 'admin_pleno') {
+        res.status(403).json({ error: 'Apenas o Administrador Pleno pode excluir usuários.' });
+        return;
+      }
+
+      const targetUid = String(req.params.uid || '')
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 150);
+      if (!targetUid || targetUid === accResult.account.uid) {
+        res.status(400).json({ error: 'Não é possível excluir o próprio usuário.' });
+        return;
+      }
+
+      const existingRes = await sbRequest<SbUserRow[]>(
+        `users?uid=eq.${encodeURIComponent(targetUid)}&select=uid,email,role&limit=1`
+      );
+      if (!existingRes.ok) {
+        res.status(502).json({ error: existingRes.errorText });
+        return;
+      }
+      const existing = existingRes.data?.[0];
+      if (!existing) {
+        res.json({ ok: true, authDeleted: false });
+        return;
+      }
+
+      if (
+        existing.email &&
+        existing.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
+      ) {
+        res.status(403).json({
+          error: 'O Administrador Pleno principal não pode ser excluído.',
+        });
+        return;
+      }
+
+      let authDeleted = false;
+      const cfg = getSupabaseConfig();
+      if (
+        cfg.configured &&
+        cfg.serviceRoleKey &&
+        !isServiceRoleRejected(cfg.serviceRoleKey)
+      ) {
+        const isUuid =
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            targetUid
+          );
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          let authUserId = isUuid ? targetUid : '';
+          if (!authUserId && existing.email) {
+            const listResp = await fetch(
+              `${cfg.baseUrl}/auth/v1/admin/users?page=1&per_page=200`,
+              {
+                method: 'GET',
+                headers: buildSupabaseHeaders(cfg.serviceRoleKey),
+                signal: controller.signal,
+              }
+            );
+            if (listResp.ok) {
+              const listData = (await listResp.json().catch(() => null)) as {
+                users?: Array<{ id?: string; email?: string }>;
+              } | null;
+              const match = listData?.users?.find(
+                (u) =>
+                  typeof u.email === 'string' &&
+                  u.email.toLowerCase() === existing.email.toLowerCase()
+              );
+              if (match?.id) {
+                authUserId = match.id;
+              }
+            }
+          }
+          if (authUserId) {
+            const delAuthResp = await fetch(
+              `${cfg.baseUrl}/auth/v1/admin/users/${encodeURIComponent(authUserId)}`,
+              {
+                method: 'DELETE',
+                headers: buildSupabaseHeaders(cfg.serviceRoleKey),
+                signal: controller.signal,
+              }
+            );
+            if (delAuthResp.ok || delAuthResp.status === 404) {
+              authDeleted = delAuthResp.ok;
+            }
+          }
+        } catch {
+          // Best-effort Supabase Auth cleanup
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      await sbRequest(`workspaces?owner_id=eq.${encodeURIComponent(targetUid)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+
+      if (existing.email) {
+        await sbRequest(
+          `invites?id=eq.${encodeURIComponent(emailToSafeId(existing.email))}`,
+          { method: 'DELETE' }
+        ).catch(() => {});
+      }
+
+      const delRes = await sbRequest(
+        `users?uid=eq.${encodeURIComponent(targetUid)}`,
+        { method: 'DELETE' }
+      );
+      if (!delRes.ok) {
+        res.status(502).json({ error: delRes.errorText });
+        return;
+      }
+
+      res.json({ ok: true, authDeleted });
+    }
+  );
+
   router.post(
     '/supabase/invites',
     requireAuth,

@@ -32,6 +32,7 @@ import {
   handleFirestoreError,
   liteDb,
   OperationType,
+  SUPER_ADMIN_EMAIL,
 } from '../lib/firebase';
 import {
   createManualOrderRow,
@@ -43,6 +44,7 @@ import {
 } from '../lib/orderSync';
 import {
   deleteSupabaseInvite,
+  deleteSupabaseUser,
   isSupabaseBackendReady,
   patchSupabaseUser,
   upsertSupabaseInvite,
@@ -233,6 +235,8 @@ export function DatabaseSpreadsheetView({
   const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState<'admin_secundario' | 'usuario'>('usuario');
   const [creatingUser, setCreatingUser] = useState(false);
+  const [confirmDeleteUserUid, setConfirmDeleteUserUid] = useState<string | null>(null);
+  const [deletingUserUid, setDeletingUserUid] = useState<string | null>(null);
   const [checkingSupabase, setCheckingSupabase] = useState(false);
   const [migratingSupabase, setMigratingSupabase] = useState(false);
   const [showSqlPreview, setShowSqlPreview] = useState(false);
@@ -503,6 +507,38 @@ export function DatabaseSpreadsheetView({
     } catch (err) {
       console.error('Erro ao alterar situação do usuário:', err);
       showTempError(formatFirestoreActionError(err));
+    }
+  };
+
+  const handleDeleteUser = async (targetUser: UserAccount) => {
+    if (
+      !isPleno ||
+      targetUser.uid === currentUser.uid ||
+      targetUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      return;
+    }
+    setDeletingUserUid(targetUser.uid);
+    try {
+      let authNote = '';
+      if (isSupabaseBackendReady()) {
+        const res = await deleteSupabaseUser(targetUser.uid);
+        deleteDoc(doc(liteDb, 'users', targetUser.uid)).catch(() => {});
+        onUsersChanged?.();
+        if (res.authDeleted) {
+          authNote = ' (removido também do Authentication do Supabase)';
+        }
+      } else {
+        await deleteDoc(doc(liteDb, 'users', targetUser.uid));
+        onUsersChanged?.();
+      }
+      setConfirmDeleteUserUid(null);
+      showTempFeedback(`Usuário ${targetUser.displayName} excluído${authNote}.`);
+    } catch (err) {
+      console.error('Erro ao excluir usuário:', err);
+      showTempError(formatFirestoreActionError(err));
+    } finally {
+      setDeletingUserUid(null);
     }
   };
 
@@ -2194,11 +2230,18 @@ export function DatabaseSpreadsheetView({
                     <th className="py-3 px-3">E-mail</th>
                     <th className="py-3 px-3 w-56">Nível de Acesso</th>
                     <th className="py-3 px-3 w-32">Situação</th>
+                    {isPleno && <th className="py-3 pr-5 text-right w-40">Ações</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {users.map((u) => {
                     const isSelf = u.uid === currentUser.uid;
+                    const isPrimarySuperAdmin =
+                      u.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
+                    const canDeleteUser = isPleno && !isSelf && !isPrimarySuperAdmin;
+                    const isConfirmingDelete = confirmDeleteUserUid === u.uid;
+                    const isDeleting = deletingUserUid === u.uid;
+
                     return (
                       <tr
                         key={u.uid}
@@ -2262,6 +2305,44 @@ export function DatabaseSpreadsheetView({
                             </span>
                           )}
                         </td>
+                        {isPleno && (
+                          <td className="py-3 pr-5 text-right">
+                            {canDeleteUser ? (
+                              isConfirmingDelete ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => handleDeleteUser(u)}
+                                    className="rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 whitespace-nowrap"
+                                  >
+                                    {isDeleting ? 'Excluindo...' : 'Confirmar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => setConfirmDeleteUserUid(null)}
+                                    className="rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteUserUid(u.uid)}
+                                  aria-label={`Excluir usuário ${u.displayName}`}
+                                  title={`Excluir ${u.displayName}`}
+                                  className="inline-flex items-center gap-1 rounded-md p-1.5 text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                                >
+                                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                                </button>
+                              )
+                            ) : (
+                              <span className="text-xs text-slate-400">—</span>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     );
                   })}

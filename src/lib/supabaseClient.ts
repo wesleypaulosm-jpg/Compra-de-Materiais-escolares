@@ -397,6 +397,17 @@ export async function patchSupabaseUser(
   });
 }
 
+export async function deleteSupabaseUser(
+  uid: string
+): Promise<{ ok: boolean; authDeleted?: boolean }> {
+  return apiRequest<{ ok: boolean; authDeleted?: boolean }>(
+    `/api/supabase/users/${encodeURIComponent(uid)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
 export async function upsertSupabaseInvite(invite: {
   id: string;
   email: string;
