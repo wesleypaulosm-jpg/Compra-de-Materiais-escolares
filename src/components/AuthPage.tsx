@@ -9,6 +9,11 @@ import {
 } from 'firebase/auth';
 import { Eye, EyeOff, Moon, Sun } from 'lucide-react';
 import { auth, googleProvider } from '../lib/firebase';
+import {
+  setSupabaseSession,
+  syncSelfToSupabaseAuth,
+  verifySupabaseLogin,
+} from '../lib/supabaseClient';
 
 interface AuthPageProps {
   theme: 'light' | 'dark';
@@ -98,17 +103,75 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           password
         );
         await updateProfile(cred.user, { displayName: name.trim() });
+        await syncSelfToSupabaseAuth({
+          displayName: name.trim(),
+          password,
+        }).catch(() => {});
         try {
           await sendEmailVerification(cred.user);
         } catch {
           // Non-blocking if verification email fails
         }
       } else {
-        await signInWithEmailAndPassword(auth, trimmedEmail, password);
+        try {
+          await signInWithEmailAndPassword(auth, trimmedEmail, password);
+          syncSelfToSupabaseAuth({ password }).catch(() => {});
+        } catch (loginErr: unknown) {
+          const loginCode =
+            typeof loginErr === 'object' && loginErr !== null && 'code' in loginErr
+              ? String((loginErr as { code: string }).code)
+              : '';
+
+          const canTrySupabaseBridge =
+            loginCode === 'auth/user-not-found' ||
+            loginCode === 'auth/wrong-password' ||
+            loginCode === 'auth/invalid-credential' ||
+            loginCode === 'auth/operation-not-allowed' ||
+            loginCode === 'auth/admin-restricted-operation' ||
+            loginCode === 'auth/too-many-requests';
+
+          if (!canTrySupabaseBridge) {
+            throw loginErr;
+          }
+
+          const sbVerify = await verifySupabaseLogin({
+            email: trimmedEmail,
+            password,
+          });
+
+          if (sbVerify?.verified && sbVerify.session) {
+            setSupabaseSession(sbVerify.session);
+            return;
+          }
+
+          if (sbVerify?.reason === 'email_not_confirmed') {
+            setErrorMsg(
+              'Este usuário foi criado no Supabase, mas o e-mail ainda não foi confirmado. No painel do Supabase (Authentication → Users), confirme o usuário ou ative "Auto Confirm User" e tente novamente.'
+            );
+            return;
+          }
+
+          if (sbVerify?.reason === 'too_many_requests') {
+            setErrorMsg(
+              'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.'
+            );
+            return;
+          }
+
+          if (sbVerify?.reason === 'invalid_credentials') {
+            setErrorMsg(
+              'E-mail ou senha incorretos no aplicativo e no Supabase. Confira os dados ou clique no usuário em Authentication → Users no Supabase para definir/confirmar a senha.'
+            );
+            return;
+          }
+
+          throw loginErr;
+        }
       }
     } catch (err: unknown) {
       try {
         sessionStorage.removeItem('pending_signup_name');
+        sessionStorage.removeItem('pending_supabase_proof');
       } catch {
         // Ignore
       }

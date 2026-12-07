@@ -22,6 +22,13 @@ import {
 import { calculateListSummary } from '../utils/calculations';
 import { extractOrderLevelEntries } from '../utils/orderAggregation';
 import { liteDb } from './firebase';
+import {
+  deleteSupabaseOrder,
+  fetchSupabaseOrders,
+  isSupabaseBackendReady,
+  patchSupabaseOrder,
+  upsertSupabaseOrder,
+} from './supabaseClient';
 
 export function formatFirestoreActionError(err: unknown): string {
   const code =
@@ -387,6 +394,14 @@ async function fetchOwnerOrders(
   ownerId: string,
   fallbackOrders: SpreadsheetOrder[]
 ): Promise<SpreadsheetOrder[]> {
+  if (isSupabaseBackendReady()) {
+    try {
+      const sbOrders = await withTimeout(fetchSupabaseOrders(), 8000);
+      return sbOrders.filter((o) => o.ownerId === ownerId);
+    } catch {
+      return fallbackOrders.filter((o) => o.ownerId === ownerId);
+    }
+  }
   const ownerQuery = query(collection(liteDb, 'orders'), where('ownerId', '==', ownerId));
   try {
     const serverSnap = await withTimeout(getDocs(ownerQuery), 6000);
@@ -505,6 +520,58 @@ async function upsertUnifiedUserOrder(params: {
       updatedAt: serverTimestamp(),
     };
 
+    const successMsg =
+      unified.levels.length > 1
+        ? `Pedido único atualizado com ${unified.levels.length} níveis (${unified.levels
+            .map((l) => l.levelLabel)
+            .join(', ')}) e enviado ao administrador.`
+        : `Pedido de "${sentNames[0]}" atualizado e enviado ao administrador.`;
+
+    if (isSupabaseBackendReady()) {
+      try {
+        await withTimeout(
+          upsertSupabaseOrder({
+            id: primaryOrder.id,
+            ownerId: primaryOrder.ownerId || currentUser.uid,
+            ownerName: primaryOrder.ownerName || safeOwnerName,
+            ownerEmail: primaryOrder.ownerEmail || safeOwnerEmail,
+            status: primaryOrder.status || 'pendente',
+            notes: primaryOrder.notes || '',
+            levelKey: unified.levelKey,
+            levelLabel: unified.levelLabel,
+            peopleCount: unified.peopleCount,
+            itemsCount: unified.itemsCount,
+            unitsCount: unified.unitsCount,
+            unitListPrice: unified.unitListPrice,
+            discountPercent: unified.discountPercent,
+            finalTotalPrice: unified.finalTotalPrice,
+            itemsSummary: unified.itemsSummary,
+            levels: unified.levels,
+          }),
+          12000,
+          'Tempo esgotado ao atualizar seu pedido no Supabase.'
+        );
+        for (const extra of extraEditableOrders) {
+          if (isAdmin || extra.status === 'pendente') {
+            await deleteSupabaseOrder(extra.id).catch(() => {});
+          }
+        }
+        // Best-effort Firestore mirror (never fails Supabase save if Firestore quota is exceeded)
+        updateDoc(doc(liteDb, 'orders', primaryOrder.id), updatePayload).catch(() => {});
+        return {
+          ok: true,
+          mode: 'updated',
+          message: successMsg,
+        };
+      } catch (err) {
+        console.error('Erro ao atualizar pedido único no Supabase:', err);
+        return {
+          ok: false,
+          message: formatFirestoreActionError(err),
+        };
+      }
+    }
+
     try {
       await withTimeout(
         updateDoc(doc(liteDb, 'orders', primaryOrder.id), updatePayload),
@@ -519,12 +586,7 @@ async function upsertUnifiedUserOrder(params: {
       return {
         ok: true,
         mode: 'updated',
-        message:
-          unified.levels.length > 1
-            ? `Pedido único atualizado com ${unified.levels.length} níveis (${unified.levels
-                .map((l) => l.levelLabel)
-                .join(', ')}) e enviado ao administrador.`
-            : `Pedido de "${sentNames[0]}" atualizado e enviado ao administrador.`,
+        message: successMsg,
       };
     } catch (err) {
       console.error('Erro ao atualizar pedido único na planilha:', err);
@@ -558,6 +620,39 @@ async function upsertUnifiedUserOrder(params: {
     updatedAt: serverTimestamp(),
   };
 
+  const createdMsg =
+    unified.levels.length > 1
+      ? `Pedido único criado com ${unified.levels.length} níveis (${sentNames.join(
+          ', '
+        )}) e enviado para o administrador.`
+      : `Pedido de "${sentNames[0]}" enviado para o administrador com sucesso.`;
+
+  if (isSupabaseBackendReady()) {
+    try {
+      await withTimeout(
+        upsertSupabaseOrder({
+          ...createPayload,
+          createdAt: undefined,
+          updatedAt: undefined,
+        }),
+        12000,
+        'Tempo esgotado ao enviar seu pedido para o Supabase.'
+      );
+      setDoc(doc(liteDb, 'orders', newOrderId), createPayload).catch(() => {});
+      return {
+        ok: true,
+        mode: 'created',
+        message: createdMsg,
+      };
+    } catch (err) {
+      console.error('Erro ao criar pedido único no Supabase:', err);
+      return {
+        ok: false,
+        message: formatFirestoreActionError(err),
+      };
+    }
+  }
+
   try {
     await withTimeout(
       setDoc(doc(liteDb, 'orders', newOrderId), createPayload),
@@ -567,12 +662,7 @@ async function upsertUnifiedUserOrder(params: {
     return {
       ok: true,
       mode: 'created',
-      message:
-        unified.levels.length > 1
-          ? `Pedido único criado com ${unified.levels.length} níveis (${sentNames.join(
-              ', '
-            )}) e enviado para o administrador.`
-          : `Pedido de "${sentNames[0]}" enviado para o administrador com sucesso.`,
+      message: createdMsg,
     };
   } catch (err) {
     console.error('Erro ao criar pedido único na planilha:', err);
@@ -666,6 +756,32 @@ export async function createManualOrderRow(params: {
     updatedAt: serverTimestamp(),
   };
 
+  if (isSupabaseBackendReady()) {
+    try {
+      await withTimeout(
+        upsertSupabaseOrder({
+          ...payload,
+          createdAt: undefined,
+          updatedAt: undefined,
+        }),
+        12000,
+        'Tempo esgotado ao adicionar linha manual no Supabase.'
+      );
+      setDoc(doc(liteDb, 'orders', orderId), payload).catch(() => {});
+      return {
+        ok: true,
+        mode: 'created',
+        message: 'Nova linha de pedido adicionada à planilha.',
+      };
+    } catch (err) {
+      console.error('Erro ao adicionar linha manual no Supabase:', err);
+      return {
+        ok: false,
+        message: formatFirestoreActionError(err),
+      };
+    }
+  }
+
   try {
     await withTimeout(
       setDoc(doc(liteDb, 'orders', orderId), payload),
@@ -684,6 +800,33 @@ export async function createManualOrderRow(params: {
       message: formatFirestoreActionError(err),
     };
   }
+}
+
+export async function updateOrderRowInDatabase(
+  orderId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  if (isSupabaseBackendReady()) {
+    await withTimeout(patchSupabaseOrder(orderId, patch), 10000);
+    updateDoc(doc(liteDb, 'orders', orderId), {
+      ...patch,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+    return;
+  }
+  await updateDoc(doc(liteDb, 'orders', orderId), {
+    ...patch,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteOrderRowInDatabase(orderId: string): Promise<void> {
+  if (isSupabaseBackendReady()) {
+    await withTimeout(deleteSupabaseOrder(orderId), 10000);
+    deleteDoc(doc(liteDb, 'orders', orderId)).catch(() => {});
+    return;
+  }
+  await deleteDoc(doc(liteDb, 'orders', orderId));
 }
 
 export async function deleteAssembledLevelFromOrders(params: {
@@ -712,36 +855,72 @@ export async function deleteAssembledLevelFromOrders(params: {
 
       if (remaining.length === 0) {
         if (currentUser.role === 'admin_pleno') {
-          await withTimeout(
-            deleteDoc(doc(liteDb, 'orders', order.id)),
-            10000,
-            'Tempo esgotado ao excluir a lista montada no servidor.'
-          );
+          if (isSupabaseBackendReady()) {
+            await withTimeout(
+              deleteSupabaseOrder(order.id),
+              10000,
+              'Tempo esgotado ao excluir a lista montada no Supabase.'
+            );
+            deleteDoc(doc(liteDb, 'orders', order.id)).catch(() => {});
+          } else {
+            await withTimeout(
+              deleteDoc(doc(liteDb, 'orders', order.id)),
+              10000,
+              'Tempo esgotado ao excluir a lista montada no servidor.'
+            );
+          }
         } else {
-          await withTimeout(
+          const emptyPatch = {
+            levels: [],
+            itemsCount: 0,
+            unitsCount: 0,
+            unitListPrice: 0,
+            finalTotalPrice: 0,
+            itemsSummary: '',
+          };
+          if (isSupabaseBackendReady()) {
+            await withTimeout(
+              patchSupabaseOrder(order.id, emptyPatch),
+              10000,
+              'Tempo esgotado ao limpar a lista montada no Supabase.'
+            );
             updateDoc(doc(liteDb, 'orders', order.id), {
-              levels: [],
-              itemsCount: 0,
-              unitsCount: 0,
-              unitListPrice: 0,
-              finalTotalPrice: 0,
-              itemsSummary: '',
+              ...emptyPatch,
               updatedAt: serverTimestamp(),
-            }),
-            10000,
-            'Tempo esgotado ao limpar a lista montada no servidor.'
-          );
+            }).catch(() => {});
+          } else {
+            await withTimeout(
+              updateDoc(doc(liteDb, 'orders', order.id), {
+                ...emptyPatch,
+                updatedAt: serverTimestamp(),
+              }),
+              10000,
+              'Tempo esgotado ao limpar a lista montada no servidor.'
+            );
+          }
         }
       } else {
         const unified = buildUnifiedOrderStats(remaining, discountPercent);
-        await withTimeout(
+        if (isSupabaseBackendReady()) {
+          await withTimeout(
+            patchSupabaseOrder(order.id, unified),
+            10000,
+            'Tempo esgotado ao atualizar os pedidos da lista montada no Supabase.'
+          );
           updateDoc(doc(liteDb, 'orders', order.id), {
             ...unified,
             updatedAt: serverTimestamp(),
-          }),
-          10000,
-          'Tempo esgotado ao atualizar os pedidos da lista montada.'
-        );
+          }).catch(() => {});
+        } else {
+          await withTimeout(
+            updateDoc(doc(liteDb, 'orders', order.id), {
+              ...unified,
+              updatedAt: serverTimestamp(),
+            }),
+            10000,
+            'Tempo esgotado ao atualizar os pedidos da lista montada.'
+          );
+        }
       }
     }
 

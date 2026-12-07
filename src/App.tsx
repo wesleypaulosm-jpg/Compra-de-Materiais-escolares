@@ -78,6 +78,20 @@ import {
   buildPurchaseOrderShareText,
   MasterPurchaseItem,
 } from './utils/orderAggregation';
+import {
+  bootstrapSupabase,
+  clearSupabaseSession,
+  fetchSupabaseOrders,
+  fetchSupabaseStatus,
+  getSupabaseSession,
+  isSupabaseBackendReady,
+  migrateToSupabase,
+  onSupabaseSessionChange,
+  saveSupabaseWorkspace,
+  setSupabaseBackendReady,
+  SupabaseAuthSession,
+} from './lib/supabaseClient';
+import { SupabaseStatusResponse } from './lib/supabaseSchema';
 
 const STORAGE_KEY = 'lista_coletiva_state_v2';
 const THEME_KEY = 'lista_coletiva_theme';
@@ -263,33 +277,30 @@ function mergeAdminTemplateWithUserWorkspace(
   };
 }
 
+function parseTimestampMs(ts: unknown): number {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'string' && ts) {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (
+    ts &&
+    typeof ts === 'object' &&
+    'toMillis' in ts &&
+    typeof (ts as { toMillis: () => number }).toMillis === 'function'
+  ) {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  return 0;
+}
+
 function sortOrdersByCreatedDesc(rows: SpreadsheetOrder[]): SpreadsheetOrder[] {
-  const getMs = (ts: unknown): number => {
-    if (
-      ts &&
-      typeof ts === 'object' &&
-      'toMillis' in ts &&
-      typeof (ts as { toMillis: () => number }).toMillis === 'function'
-    ) {
-      return (ts as { toMillis: () => number }).toMillis();
-    }
-    return 0;
-  };
-  return [...rows].sort((a, b) => getMs(b.createdAt) - getMs(a.createdAt));
+  return [...rows].sort(
+    (a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)
+  );
 }
 
 function getOrdersSignature(rows: SpreadsheetOrder[]): string {
-  const getMs = (ts: unknown): number => {
-    if (
-      ts &&
-      typeof ts === 'object' &&
-      'toMillis' in ts &&
-      typeof (ts as { toMillis: () => number }).toMillis === 'function'
-    ) {
-      return (ts as { toMillis: () => number }).toMillis();
-    }
-    return 0;
-  };
   return rows
     .map((o) =>
       [
@@ -305,7 +316,7 @@ function getOrdersSignature(rows: SpreadsheetOrder[]): string {
         o.status,
         o.notes,
         o.itemsSummary.length,
-        getMs(o.updatedAt),
+        parseTimestampMs(o.updatedAt),
         Array.isArray(o.levels) ? o.levels.length : 0,
       ].join(':')
     )
@@ -322,11 +333,37 @@ export default function App() {
   });
 
   const [authReady, setAuthReady] = useState(false);
+  const [firebaseAuthResolved, setFirebaseAuthResolved] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [supabaseSession, setSupabaseSession] = useState<SupabaseAuthSession | null>(
+    () => getSupabaseSession()
+  );
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
   const [orders, setOrders] = useState<SpreadsheetOrder[]>([]);
   const [allUsers, setAllUsers] = useState<UserAccount[]>([]);
   const [invites, setInvites] = useState<UserInvite[]>([]);
+
+  const activeSessionUser = useMemo(() => {
+    if (firebaseUser) {
+      return {
+        kind: 'firebase' as const,
+        uid: firebaseUser.uid,
+        email: firebaseUser.email || '',
+        displayName: firebaseUser.displayName || '',
+        emailVerified: firebaseUser.emailVerified,
+      };
+    }
+    if (supabaseSession) {
+      return {
+        kind: 'supabase' as const,
+        uid: supabaseSession.user.uid,
+        email: supabaseSession.user.email,
+        displayName: supabaseSession.user.displayName,
+        emailVerified: supabaseSession.user.emailVerified,
+      };
+    }
+    return null;
+  }, [firebaseUser, supabaseSession]);
 
   const [state, setState] = useState<PersistedState>(() => loadLocalState());
   const [activeTab, setActiveTab] = useState<ActiveTab>('lists');
@@ -335,6 +372,8 @@ export default function App() {
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncDone, setSyncDone] = useState(false);
   const [appSyncError, setAppSyncError] = useState('');
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseStatusResponse | null>(null);
+  const [supabaseReady, setSupabaseReady] = useState(false);
 
   const workspaceLoadedRef = useRef(false);
   const lastSyncedWorkspaceJsonRef = useRef<string>('');
@@ -365,11 +404,28 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  // Auth listener & User profile bootstrap
+  // Auth listeners (Firebase Auth + native Supabase Auth)
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    const unsubFb = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
-      if (!user) {
+      setFirebaseAuthResolved(true);
+    });
+    const unsubSb = onSupabaseSessionChange((session) => {
+      setSupabaseSession(session);
+    });
+    return () => {
+      unsubFb();
+      unsubSb();
+    };
+  }, []);
+
+  // User profile bootstrap (Supabase-first with Firestore fallback)
+  useEffect(() => {
+    if (!firebaseAuthResolved) return;
+    let cancelled = false;
+
+    const runBootstrap = async () => {
+      if (!activeSessionUser) {
         setUserAccount(null);
         setOrders([]);
         setAllUsers([]);
@@ -383,6 +439,9 @@ export default function App() {
         userWorkspaceRef.current = null;
         lastOrdersSignatureRef.current = '';
         setAppSyncError('');
+        setSupabaseBackendReady(false);
+        setSupabaseReady(false);
+        setSupabaseStatus(null);
         if (window.location.pathname !== '/' || window.location.search || window.location.hash) {
           window.history.replaceState(null, '', '/');
         }
@@ -390,21 +449,152 @@ export default function App() {
         return;
       }
 
+      let pendingName = '';
+      let pendingSupabaseProof = '';
+      try {
+        pendingName = sessionStorage.getItem('pending_signup_name') || '';
+        pendingSupabaseProof = sessionStorage.getItem('pending_supabase_proof') || '';
+        sessionStorage.removeItem('pending_signup_name');
+        sessionStorage.removeItem('pending_supabase_proof');
+      } catch {
+        // Ignore
+      }
+
+      // 1. Try Supabase bootstrap via /api/supabase/bootstrap
+      const sbBoot = await bootstrapSupabase(pendingName, pendingSupabaseProof);
+      if (cancelled) return;
+
+      if (sbBoot?.status) {
+        setSupabaseStatus(sbBoot.status);
+      }
+
+      if (sbBoot?.ready && sbBoot.account) {
+        setSupabaseBackendReady(true);
+        setSupabaseReady(true);
+        setUserAccount(sbBoot.account);
+
+        const sbOrders = sortOrdersByCreatedDesc(sbBoot.orders ?? []);
+        lastOrdersSignatureRef.current = getOrdersSignature(sbOrders);
+        setOrders(sbOrders);
+
+        const sbIsAdmin =
+          sbBoot.account.active &&
+          (sbBoot.account.role === 'admin_pleno' ||
+            sbBoot.account.role === 'admin_secundario');
+
+        if (sbIsAdmin) {
+          setAllUsers(sbBoot.users ?? []);
+          setInvites(sbBoot.invites ?? []);
+
+          if (
+            sbBoot.sharedWorkspace &&
+            Array.isArray(sbBoot.sharedWorkspace.lists) &&
+            sbBoot.sharedWorkspace.lists.length > 0
+          ) {
+            const incomingState: PersistedState = {
+              lists: sbBoot.sharedWorkspace.lists,
+              activeListId:
+                sbBoot.sharedWorkspace.activeListId ||
+                sbBoot.sharedWorkspace.lists[0].id,
+              discountConfig: sbBoot.sharedWorkspace.discountConfig,
+            };
+            lastSyncedWorkspaceJsonRef.current = JSON.stringify(incomingState);
+            setState(incomingState);
+          } else {
+            // Seed empty Supabase shared workspace once from Firestore if available
+            try {
+              const fsShared = await withTimeout(
+                liteGetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva')),
+                5000
+              );
+              if (fsShared.exists()) {
+                const sData = fsShared.data();
+                if (
+                  Array.isArray(sData.lists) &&
+                  sData.lists.length > 0 &&
+                  sData.discountConfig
+                ) {
+                  const seeded: PersistedState = {
+                    lists: sData.lists as GradeList[],
+                    activeListId: String(sData.activeListId || sData.lists[0].id),
+                    discountConfig: sData.discountConfig as DiscountConfig,
+                  };
+                  lastSyncedWorkspaceJsonRef.current = JSON.stringify(seeded);
+                  setState(seeded);
+                  await saveSupabaseWorkspace({
+                    scope: 'shared',
+                    ...seeded,
+                  }).catch(() => {});
+                }
+              }
+            } catch {
+              // Non-blocking seed check
+            }
+          }
+        } else {
+          const adminTpl = sbBoot.sharedWorkspace
+            ? {
+                lists: sbBoot.sharedWorkspace.lists,
+                activeListId: sbBoot.sharedWorkspace.activeListId,
+                discountConfig: sbBoot.sharedWorkspace.discountConfig,
+              }
+            : null;
+          const personalWs = sbBoot.personalWorkspace
+            ? {
+                lists: sbBoot.personalWorkspace.lists,
+                activeListId: sbBoot.personalWorkspace.activeListId,
+                discountConfig: sbBoot.personalWorkspace.discountConfig,
+              }
+            : null;
+          adminTemplateRef.current = adminTpl;
+          userWorkspaceRef.current = personalWs;
+          const merged = mergeAdminTemplateWithUserWorkspace(
+            adminTpl ?? getDefaultState(),
+            personalWs
+          );
+          lastSyncedWorkspaceJsonRef.current = JSON.stringify(merged);
+          setState(merged);
+        }
+
+        setAppSyncError('');
+        workspaceLoadedRef.current = true;
+        setAuthReady(true);
+        return;
+      }
+
+      setSupabaseBackendReady(false);
+      setSupabaseReady(false);
+
+      if (!firebaseUser) {
+        setUserAccount({
+          uid: activeSessionUser.uid,
+          displayName:
+            activeSessionUser.displayName ||
+            activeSessionUser.email.split('@')[0] ||
+            'Usuário',
+          email: activeSessionUser.email,
+          role: 'usuario',
+          active: true,
+        });
+        setAppSyncError(
+          sbBoot?.error ||
+            sbBoot?.status?.message ||
+            'Não foi possível carregar os dados no Supabase no momento.'
+        );
+        workspaceLoadedRef.current = true;
+        setAuthReady(true);
+        return;
+      }
+
+      const user = firebaseUser;
       const userRef = liteDoc(liteDb, 'users', user.uid);
       const isSuperAdmin =
         user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
         user.emailVerified;
 
-      let pendingName = '';
-      try {
-        pendingName = sessionStorage.getItem('pending_signup_name') || '';
-        sessionStorage.removeItem('pending_signup_name');
-      } catch {
-        // Ignore
-      }
-
       try {
         const snap = await withTimeout(liteGetDoc(userRef), 6000);
+        if (cancelled) return;
         if (!snap.exists()) {
           let assignedRole: UserRole = isSuperAdmin ? 'admin_pleno' : 'usuario';
           let assignedName =
@@ -445,6 +635,7 @@ export default function App() {
             updatedAt: liteServerTimestamp(),
           };
           await withTimeout(liteSetDoc(userRef, newAccount), 8000);
+          if (cancelled) return;
           setUserAccount({
             uid: user.uid,
             displayName: cleanName,
@@ -462,25 +653,33 @@ export default function App() {
               }),
               8000
             );
+            if (cancelled) return;
             setUserAccount({ ...existingAccount, role: 'admin_pleno' });
           } else {
             setUserAccount(existingAccount);
           }
         }
       } catch (err) {
+        if (cancelled) return;
         console.error('Erro ao inicializar perfil:', err);
         setAppSyncError(formatFirestoreActionError(err));
       }
 
-      setAuthReady(true);
-    });
+      if (!cancelled) {
+        setAuthReady(true);
+      }
+    };
 
-    return () => unsubscribe();
-  }, []);
+    void runBootstrap();
 
-  // Real-time listener for current user's profile
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseAuthResolved, firebaseUser?.uid, supabaseSession?.user.uid]);
+
+  // Real-time listener for current user's profile (Firestore mode only)
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!firebaseUser || supabaseReady) return;
     const path = `users/${firebaseUser.uid}`;
     const unsub = onSnapshot(
       doc(db, 'users', firebaseUser.uid),
@@ -507,14 +706,122 @@ export default function App() {
       }
     );
     return () => unsub();
-  }, [firebaseUser]);
+  }, [firebaseUser, supabaseReady]);
 
-  // Real-time listener for Spreadsheet Orders (role-scoped + active server refresh)
+  // Real-time listener / Supabase sync for Orders, Users, Invites, and Workspaces
   const accountRole = userAccount?.role;
   const accountActive = userAccount?.active;
 
   useEffect(() => {
-    if (!firebaseUser || !accountRole) return;
+    if (!activeSessionUser || !accountRole || !supabaseReady) return;
+
+    let polling = false;
+    const syncAllFromSupabase = async () => {
+      if (document.visibilityState === 'hidden' || polling) return;
+      polling = true;
+      try {
+        const boot = await bootstrapSupabase();
+        if (!boot?.ready) return;
+
+        if (boot.account) {
+          setUserAccount((prev) => {
+            const incoming = boot.account!;
+            if (
+              prev &&
+              prev.uid === incoming.uid &&
+              prev.displayName === incoming.displayName &&
+              prev.email === incoming.email &&
+              prev.role === incoming.role &&
+              prev.active === incoming.active
+            ) {
+              return prev;
+            }
+            return incoming;
+          });
+        }
+
+        const sortedOrders = sortOrdersByCreatedDesc(boot.orders ?? []);
+        const sig = getOrdersSignature(sortedOrders);
+        if (sig !== lastOrdersSignatureRef.current) {
+          lastOrdersSignatureRef.current = sig;
+          setOrders(sortedOrders);
+        }
+
+        const isAdmin =
+          boot.account?.active &&
+          (boot.account.role === 'admin_pleno' ||
+            boot.account.role === 'admin_secundario');
+        if (isAdmin) {
+          setAllUsers(boot.users ?? []);
+          setInvites(boot.invites ?? []);
+          if (
+            !pendingLocalSyncRef.current &&
+            boot.sharedWorkspace &&
+            Array.isArray(boot.sharedWorkspace.lists) &&
+            boot.sharedWorkspace.lists.length > 0
+          ) {
+            const incomingState: PersistedState = {
+              lists: boot.sharedWorkspace.lists,
+              activeListId:
+                boot.sharedWorkspace.activeListId ||
+                boot.sharedWorkspace.lists[0].id,
+              discountConfig: boot.sharedWorkspace.discountConfig,
+            };
+            const incomingJson = JSON.stringify(incomingState);
+            if (incomingJson !== lastSyncedWorkspaceJsonRef.current) {
+              lastSyncedWorkspaceJsonRef.current = incomingJson;
+              setState(incomingState);
+            }
+          }
+        } else if (!pendingLocalSyncRef.current) {
+          const adminTpl = boot.sharedWorkspace
+            ? {
+                lists: boot.sharedWorkspace.lists,
+                activeListId: boot.sharedWorkspace.activeListId,
+                discountConfig: boot.sharedWorkspace.discountConfig,
+              }
+            : null;
+          const personalWs = boot.personalWorkspace
+            ? {
+                lists: boot.personalWorkspace.lists,
+                activeListId: boot.personalWorkspace.activeListId,
+                discountConfig: boot.personalWorkspace.discountConfig,
+              }
+            : null;
+          adminTemplateRef.current = adminTpl;
+          userWorkspaceRef.current = personalWs;
+          const merged = mergeAdminTemplateWithUserWorkspace(
+            adminTpl ?? getDefaultState(),
+            personalWs
+          );
+          const mergedJson = JSON.stringify(merged);
+          if (mergedJson !== lastSyncedWorkspaceJsonRef.current) {
+            lastSyncedWorkspaceJsonRef.current = mergedJson;
+            setState(merged);
+          }
+        }
+      } catch {
+        // Non-blocking background sync
+      } finally {
+        polling = false;
+      }
+    };
+
+    const intervalId = window.setInterval(syncAllFromSupabase, 8000);
+    window.addEventListener('online', syncAllFromSupabase);
+    window.addEventListener('focus', syncAllFromSupabase);
+    document.addEventListener('visibilitychange', syncAllFromSupabase);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', syncAllFromSupabase);
+      window.removeEventListener('focus', syncAllFromSupabase);
+      document.removeEventListener('visibilitychange', syncAllFromSupabase);
+    };
+  }, [activeSessionUser?.uid, accountRole, supabaseReady]);
+
+  useEffect(() => {
+    if (!firebaseUser || !accountRole || supabaseReady) return;
 
     const isAdmin =
       accountActive !== false &&
@@ -582,11 +889,11 @@ export default function App() {
       window.removeEventListener('focus', refreshOrdersFromServer);
       document.removeEventListener('visibilitychange', refreshOrdersFromServer);
     };
-  }, [firebaseUser?.uid, accountRole, accountActive]);
+  }, [firebaseUser?.uid, accountRole, accountActive, supabaseReady]);
 
-  // Real-time listener for Users & Invites list (only when Admin)
+  // Real-time listener for Users & Invites list (Firestore mode only when Admin)
   useEffect(() => {
-    if (!firebaseUser || !userAccount) return;
+    if (!firebaseUser || !userAccount || supabaseReady) return;
     const isAdmin =
       userAccount.role === 'admin_pleno' ||
       userAccount.role === 'admin_secundario';
@@ -625,7 +932,7 @@ export default function App() {
       unsubUsers();
       unsubInvites();
     };
-  }, [firebaseUser?.uid, accountRole, accountActive]);
+  }, [firebaseUser?.uid, accountRole, accountActive, supabaseReady]);
 
   const isSharedAdminWorkspace = Boolean(
     accountActive &&
@@ -633,9 +940,9 @@ export default function App() {
         accountRole === 'admin_secundario')
   );
 
-  // Real-time listener for shared admin workspace (admin read/write) OR admin-template + user personal workspace (regular user)
+  // Real-time listener for shared admin workspace (Firestore fallback when Supabase is not ready)
   useEffect(() => {
-    if (!firebaseUser || !accountRole) return;
+    if (!firebaseUser || !accountRole || supabaseReady) return;
 
     const sharedRef = doc(db, 'shared_workspaces', 'coletiva');
 
@@ -874,7 +1181,7 @@ export default function App() {
       window.removeEventListener('focus', refreshAdminTemplateFromServer);
       document.removeEventListener('visibilitychange', refreshAdminTemplateFromServer);
     };
-  }, [firebaseUser?.uid, accountRole, isSharedAdminWorkspace]);
+  }, [firebaseUser?.uid, accountRole, isSharedAdminWorkspace, supabaseReady]);
 
   // Persist state locally + immediate real-time sync to Firestore workspace
   useEffect(() => {
@@ -884,7 +1191,7 @@ export default function App() {
       // Ignore storage quota errors
     }
 
-    if (!firebaseUser || !userAccount || !workspaceLoadedRef.current) return;
+    if (!activeSessionUser || !userAccount || !workspaceLoadedRef.current) return;
 
     const sanitizeItemForFirestore = (item: StationeryItem): StationeryItem => {
       const clean: StationeryItem = {
@@ -961,6 +1268,49 @@ export default function App() {
       if (!isSharedAdminWorkspace) {
         userWorkspaceRef.current = payloadState;
       }
+
+      if (supabaseReady || isSupabaseBackendReady()) {
+        saveSupabaseWorkspace({
+          scope: isSharedAdminWorkspace ? 'shared' : 'personal',
+          activeListId: payloadState.activeListId,
+          lists: payloadState.lists,
+          discountConfig: payloadState.discountConfig,
+        })
+          .then(() => {
+            lastSyncedWorkspaceJsonRef.current = payloadJson;
+            // Best-effort mirror to Firestore when signed in with Firebase
+            if (firebaseUser) {
+              if (isSharedAdminWorkspace) {
+                liteSetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva'), {
+                  id: 'coletiva',
+                  updatedBy: firebaseUser.uid,
+                  ...payloadState,
+                  updatedAt: liteServerTimestamp(),
+                }).catch(() => {});
+              } else {
+                liteSetDoc(liteDoc(liteDb, 'workspaces', firebaseUser.uid), {
+                  ownerId: firebaseUser.uid,
+                  ...payloadState,
+                  updatedAt: liteServerTimestamp(),
+                }).catch(() => {});
+              }
+            }
+          })
+          .catch((err) => {
+            console.error('Erro ao sincronizar workspace no Supabase:', err);
+            setAppSyncError(formatFirestoreActionError(err));
+          })
+          .finally(() => {
+            pendingLocalSyncRef.current = false;
+          });
+        return;
+      }
+
+      if (!firebaseUser) {
+        pendingLocalSyncRef.current = false;
+        return;
+      }
+
       const writePromise = isSharedAdminWorkspace
         ? withTimeout(
             liteSetDoc(liteDoc(liteDb, 'shared_workspaces', 'coletiva'), {
@@ -998,7 +1348,7 @@ export default function App() {
         window.clearTimeout(syncTimerRef.current);
       }
     };
-  }, [state, firebaseUser, userAccount, isSharedAdminWorkspace]);
+  }, [state, activeSessionUser, firebaseUser, userAccount, isSharedAdminWorkspace, supabaseReady]);
 
   const activeList = useMemo(
     () =>
@@ -1457,6 +1807,72 @@ export default function App() {
     setActiveTab('lists');
   };
 
+  const refreshOrdersNow = async (adminScope: boolean, uid: string) => {
+    if (supabaseReady || isSupabaseBackendReady()) {
+      const sbRows = await withTimeout(fetchSupabaseOrders(), 8000);
+      const sorted = sortOrdersByCreatedDesc(sbRows);
+      lastOrdersSignatureRef.current = getOrdersSignature(sorted);
+      setOrders(sorted);
+      return;
+    }
+    const liteOrdersQ = adminScope
+      ? liteQuery(liteCollection(liteDb, 'orders'))
+      : liteQuery(liteCollection(liteDb, 'orders'), liteWhere('ownerId', '==', uid));
+    const snap = await withTimeout(
+      liteGetDocs(liteOrdersQ),
+      8000,
+      'Tempo esgotado ao buscar pedidos no servidor.'
+    );
+    const rows = sortOrdersByCreatedDesc(
+      snap.docs.map((d) => d.data() as SpreadsheetOrder)
+    );
+    lastOrdersSignatureRef.current = getOrdersSignature(rows);
+    setOrders(rows);
+  };
+
+  const handleCheckSupabaseAndSync = async (): Promise<SupabaseStatusResponse | null> => {
+    const status = await fetchSupabaseStatus();
+    setSupabaseStatus(status);
+    if (status?.configured && status?.tablesReady) {
+      const boot = await bootstrapSupabase();
+      if (boot?.ready && boot.account) {
+        setSupabaseBackendReady(true);
+        setSupabaseReady(true);
+        setUserAccount(boot.account);
+        const sortedOrders = sortOrdersByCreatedDesc(boot.orders ?? []);
+        lastOrdersSignatureRef.current = getOrdersSignature(sortedOrders);
+        setOrders(sortedOrders);
+        if (boot.users) setAllUsers(boot.users);
+        if (boot.invites) setInvites(boot.invites);
+      }
+    } else {
+      setSupabaseBackendReady(false);
+      setSupabaseReady(false);
+    }
+    return status;
+  };
+
+  const handleMigrateDataToSupabase = async () => {
+    const res = await migrateToSupabase({
+      users: allUsers.length > 0 ? allUsers : userAccount ? [userAccount] : [],
+      invites,
+      sharedWorkspace: {
+        activeListId: state.activeListId,
+        lists: state.lists,
+        discountConfig: state.discountConfig as unknown as Record<string, unknown>,
+      } as unknown as {
+        activeListId: string;
+        lists: GradeList[];
+        discountConfig: DiscountConfig;
+      },
+      orders,
+    });
+    if (res.ok) {
+      await handleCheckSupabaseAndSync();
+    }
+    return res;
+  };
+
   const handleRefreshVerification = async () => {
     if (!firebaseUser) return;
     await firebaseUser.reload();
@@ -1477,25 +1893,29 @@ export default function App() {
     );
   }
 
-  if (!firebaseUser) {
+  if (!activeSessionUser) {
     return <AuthPage theme={theme} onToggleTheme={toggleTheme} />;
   }
 
   const effectiveAccount: UserAccount = userAccount ?? {
-    uid: firebaseUser.uid,
-    displayName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário',
-    email: firebaseUser.email || '',
+    uid: activeSessionUser.uid,
+    displayName:
+      activeSessionUser.displayName ||
+      activeSessionUser.email.split('@')[0] ||
+      'Usuário',
+    email: activeSessionUser.email || '',
     role:
-      firebaseUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
-      firebaseUser.emailVerified
+      activeSessionUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
+      activeSessionUser.emailVerified
         ? 'admin_pleno'
         : 'usuario',
     active: true,
   };
 
   const needsAdminVerification =
-    firebaseUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
-    !firebaseUser.emailVerified;
+    Boolean(firebaseUser) &&
+    activeSessionUser.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() &&
+    !activeSessionUser.emailVerified;
 
   const isAdminUser =
     effectiveAccount.active &&
@@ -1539,10 +1959,84 @@ export default function App() {
               type="button"
               disabled={syncingNow}
               onClick={async () => {
-                if (!firebaseUser) return;
+                if (!activeSessionUser) return;
                 setSyncingNow(true);
                 setSyncDone(false);
                 try {
+                  const sbBoot = await bootstrapSupabase();
+                  if (sbBoot?.status) {
+                    setSupabaseStatus(sbBoot.status);
+                  }
+                  if (sbBoot?.ready && sbBoot.account) {
+                    setSupabaseBackendReady(true);
+                    setSupabaseReady(true);
+                    setUserAccount(sbBoot.account);
+                    const sbOrders = sortOrdersByCreatedDesc(sbBoot.orders ?? []);
+                    lastOrdersSignatureRef.current = getOrdersSignature(sbOrders);
+                    setOrders(sbOrders);
+
+                    const adminScope =
+                      sbBoot.account.active &&
+                      (sbBoot.account.role === 'admin_pleno' ||
+                        sbBoot.account.role === 'admin_secundario');
+                    if (adminScope) {
+                      setAllUsers(sbBoot.users ?? []);
+                      setInvites(sbBoot.invites ?? []);
+                      if (
+                        sbBoot.sharedWorkspace &&
+                        Array.isArray(sbBoot.sharedWorkspace.lists) &&
+                        sbBoot.sharedWorkspace.lists.length > 0
+                      ) {
+                        const incomingState: PersistedState = {
+                          lists: sbBoot.sharedWorkspace.lists,
+                          activeListId:
+                            sbBoot.sharedWorkspace.activeListId ||
+                            sbBoot.sharedWorkspace.lists[0].id,
+                          discountConfig: sbBoot.sharedWorkspace.discountConfig,
+                        };
+                        lastSyncedWorkspaceJsonRef.current =
+                          JSON.stringify(incomingState);
+                        setState(incomingState);
+                      }
+                    } else {
+                      const adminTpl = sbBoot.sharedWorkspace
+                        ? {
+                            lists: sbBoot.sharedWorkspace.lists,
+                            activeListId: sbBoot.sharedWorkspace.activeListId,
+                            discountConfig: sbBoot.sharedWorkspace.discountConfig,
+                          }
+                        : null;
+                      const personalWs = sbBoot.personalWorkspace
+                        ? {
+                            lists: sbBoot.personalWorkspace.lists,
+                            activeListId: sbBoot.personalWorkspace.activeListId,
+                            discountConfig:
+                              sbBoot.personalWorkspace.discountConfig,
+                          }
+                        : null;
+                      adminTemplateRef.current = adminTpl;
+                      userWorkspaceRef.current = personalWs;
+                      const merged = mergeAdminTemplateWithUserWorkspace(
+                        adminTpl ?? getDefaultState(),
+                        personalWs
+                      );
+                      lastSyncedWorkspaceJsonRef.current = JSON.stringify(merged);
+                      setState(merged);
+                    }
+                    setSyncDone(true);
+                    setTimeout(() => setSyncDone(false), 2500);
+                    return;
+                  }
+
+                  if (!firebaseUser) {
+                    setAppSyncError(
+                      sbBoot?.error ||
+                        sbBoot?.status?.message ||
+                        'Não foi possível sincronizar com o Supabase no momento.'
+                    );
+                    return;
+                  }
+
                   const userSnap = await withTimeout(
                     liteGetDoc(liteDoc(liteDb, 'users', firebaseUser.uid)),
                     8000
@@ -1621,22 +2115,7 @@ export default function App() {
                     setState(merged);
                   }
 
-                  const liteOrdersQ = adminScope
-                    ? liteQuery(liteCollection(liteDb, 'orders'))
-                    : liteQuery(
-                        liteCollection(liteDb, 'orders'),
-                        liteWhere('ownerId', '==', firebaseUser.uid)
-                      );
-                  const ordersSnap = await withTimeout(
-                    liteGetDocs(liteOrdersQ),
-                    8000,
-                    'Tempo esgotado ao buscar pedidos no servidor.'
-                  );
-                  const rows = sortOrdersByCreatedDesc(
-                    ordersSnap.docs.map((d) => d.data() as SpreadsheetOrder)
-                  );
-                  lastOrdersSignatureRef.current = getOrdersSignature(rows);
-                  setOrders(rows);
+                  await refreshOrdersNow(adminScope, activeSessionUser.uid);
                   setSyncDone(true);
                   setTimeout(() => setSyncDone(false), 2500);
                 } catch (err) {
@@ -1687,7 +2166,12 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => signOut(auth)}
+              onClick={() => {
+                clearSupabaseSession();
+                if (firebaseUser) {
+                  signOut(auth).catch(() => {});
+                }
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:border-red-200 dark:hover:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1723,6 +2207,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={async () => {
+                  if (!firebaseUser) return;
                   try {
                     await sendEmailVerification(firebaseUser);
                     setVerificationSent(true);
@@ -1796,16 +2281,7 @@ export default function App() {
                     discountPercent,
                   });
                   if (res.ok) {
-                    const liteOrdersQ = liteQuery(liteCollection(liteDb, 'orders'));
-                    await withTimeout(liteGetDocs(liteOrdersQ), 6000)
-                      .then((snap) => {
-                        const rows = sortOrdersByCreatedDesc(
-                          snap.docs.map((d) => d.data() as SpreadsheetOrder)
-                        );
-                        lastOrdersSignatureRef.current = getOrdersSignature(rows);
-                        setOrders(rows);
-                      })
-                      .catch(() => {});
+                    await refreshOrdersNow(true, activeSessionUser.uid).catch(() => {});
                   }
                   return res;
                 }}
@@ -1836,21 +2312,7 @@ export default function App() {
                   orders,
                 });
                 if (res.ok) {
-                  const liteOrdersQ = isAdminUser
-                    ? liteQuery(liteCollection(liteDb, 'orders'))
-                    : liteQuery(
-                        liteCollection(liteDb, 'orders'),
-                        liteWhere('ownerId', '==', firebaseUser.uid)
-                      );
-                  withTimeout(liteGetDocs(liteOrdersQ), 6000)
-                    .then((snap) => {
-                      const rows = sortOrdersByCreatedDesc(
-                        snap.docs.map((d) => d.data() as SpreadsheetOrder)
-                      );
-                      lastOrdersSignatureRef.current = getOrdersSignature(rows);
-                      setOrders(rows);
-                    })
-                    .catch(() => {});
+                  refreshOrdersNow(isAdminUser, activeSessionUser.uid).catch(() => {});
                 }
                 return res;
               }}
@@ -1862,21 +2324,7 @@ export default function App() {
                   orders,
                 });
                 if (res.ok) {
-                  const liteOrdersQ = isAdminUser
-                    ? liteQuery(liteCollection(liteDb, 'orders'))
-                    : liteQuery(
-                        liteCollection(liteDb, 'orders'),
-                        liteWhere('ownerId', '==', firebaseUser.uid)
-                      );
-                  withTimeout(liteGetDocs(liteOrdersQ), 6000)
-                    .then((snap) => {
-                      const rows = sortOrdersByCreatedDesc(
-                        snap.docs.map((d) => d.data() as SpreadsheetOrder)
-                      );
-                      lastOrdersSignatureRef.current = getOrdersSignature(rows);
-                      setOrders(rows);
-                    })
-                    .catch(() => {});
+                  refreshOrdersNow(isAdminUser, activeSessionUser.uid).catch(() => {});
                 }
                 return res;
               }}
@@ -1921,6 +2369,9 @@ export default function App() {
             activeList={activeList}
             allLists={state.lists}
             discountPercent={discountPercent}
+            supabaseStatus={supabaseStatus}
+            onCheckSupabase={handleCheckSupabaseAndSync}
+            onMigrateToSupabase={handleMigrateDataToSupabase}
             onSendAllOrdersToSpreadsheet={(): Promise<SendOrderResult> =>
               sendAllFilledListsToOrdersDatabase({
                 currentUser: effectiveAccount,
@@ -1930,21 +2381,10 @@ export default function App() {
               })
             }
             onOrdersChanged={() => {
-              const liteOrdersQ = isAdminUser
-                ? liteQuery(liteCollection(liteDb, 'orders'))
-                : liteQuery(
-                    liteCollection(liteDb, 'orders'),
-                    liteWhere('ownerId', '==', firebaseUser.uid)
-                  );
-              withTimeout(liteGetDocs(liteOrdersQ), 6000)
-                .then((snap) => {
-                  const rows = sortOrdersByCreatedDesc(
-                    snap.docs.map((d) => d.data() as SpreadsheetOrder)
-                  );
-                  lastOrdersSignatureRef.current = getOrdersSignature(rows);
-                  setOrders(rows);
-                })
-                .catch(() => {});
+              refreshOrdersNow(isAdminUser, activeSessionUser.uid).catch(() => {});
+            }}
+            onUsersChanged={() => {
+              handleCheckSupabaseAndSync().catch(() => {});
             }}
           />
         )}

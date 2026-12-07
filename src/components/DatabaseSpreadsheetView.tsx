@@ -7,11 +7,15 @@ import {
   updateDoc,
 } from 'firebase/firestore/lite';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Database,
   Download,
   Layers,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShieldCheck,
@@ -31,10 +35,23 @@ import {
 } from '../lib/firebase';
 import {
   createManualOrderRow,
+  deleteOrderRowInDatabase,
   formatFirestoreActionError,
   sendListToOrdersDatabase,
   SendOrderResult,
+  updateOrderRowInDatabase,
 } from '../lib/orderSync';
+import {
+  deleteSupabaseInvite,
+  isSupabaseBackendReady,
+  patchSupabaseUser,
+  upsertSupabaseInvite,
+  upsertSupabaseUser,
+} from '../lib/supabaseClient';
+import {
+  SUPABASE_SETUP_SQL,
+  SupabaseStatusResponse,
+} from '../lib/supabaseSchema';
 import {
   GradeLevelKey,
   GradeList,
@@ -63,8 +80,21 @@ interface DatabaseSpreadsheetViewProps {
   activeList: GradeList;
   allLists?: GradeList[];
   discountPercent: number;
+  supabaseStatus?: SupabaseStatusResponse | null;
+  onCheckSupabase?: () => Promise<SupabaseStatusResponse | null>;
+  onMigrateToSupabase?: () => Promise<{
+    ok: boolean;
+    summary?: {
+      users: number;
+      invites: number;
+      workspaces: number;
+      orders: number;
+    };
+    error?: string;
+  }>;
   onSendAllOrdersToSpreadsheet?: () => Promise<SendOrderResult>;
   onOrdersChanged?: () => void;
+  onUsersChanged?: () => void;
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -184,8 +214,12 @@ export function DatabaseSpreadsheetView({
   activeList,
   allLists,
   discountPercent,
+  supabaseStatus,
+  onCheckSupabase,
+  onMigrateToSupabase,
   onSendAllOrdersToSpreadsheet,
   onOrdersChanged,
+  onUsersChanged,
 }: DatabaseSpreadsheetViewProps) {
   const [subTab, setSubTab] = useState<'orders' | 'users'>('orders');
   const [search, setSearch] = useState('');
@@ -199,6 +233,10 @@ export function DatabaseSpreadsheetView({
   const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState<'admin_secundario' | 'usuario'>('usuario');
   const [creatingUser, setCreatingUser] = useState(false);
+  const [checkingSupabase, setCheckingSupabase] = useState(false);
+  const [migratingSupabase, setMigratingSupabase] = useState(false);
+  const [showSqlPreview, setShowSqlPreview] = useState(false);
+  const [sqlCopied, setSqlCopied] = useState(false);
 
   const isPleno = currentUser.role === 'admin_pleno';
   const isAnyAdmin =
@@ -358,9 +396,7 @@ export function DatabaseSpreadsheetView({
   ) => {
     try {
       for (const order of userRow.orders) {
-        const nextPayload: Record<string, unknown> = {
-          updatedAt: serverTimestamp(),
-        };
+        const nextPayload: Record<string, unknown> = {};
         if (patch.ownerName !== undefined && isPleno) {
           nextPayload.ownerName =
             patch.ownerName.trim().slice(0, 100) || 'Participante';
@@ -401,7 +437,7 @@ export function DatabaseSpreadsheetView({
           nextPayload.notes = patch.notes.slice(0, 500);
         }
 
-        await updateDoc(doc(liteDb, 'orders', order.id), nextPayload);
+        await updateOrderRowInDatabase(order.id, nextPayload);
       }
       onOrdersChanged?.();
     } catch (err) {
@@ -413,7 +449,7 @@ export function DatabaseSpreadsheetView({
   const handleDeleteUserOrders = async (userOrders: SpreadsheetOrder[]) => {
     try {
       for (const ord of userOrders) {
-        await deleteDoc(doc(liteDb, 'orders', ord.id));
+        await deleteOrderRowInDatabase(ord.id);
       }
       onOrdersChanged?.();
       showTempFeedback('Registro removido da planilha.');
@@ -426,10 +462,19 @@ export function DatabaseSpreadsheetView({
   const handleChangeUserRole = async (targetUser: UserAccount, nextRole: UserRole) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
     try {
-      await updateDoc(doc(liteDb, 'users', targetUser.uid), {
-        role: nextRole,
-        updatedAt: serverTimestamp(),
-      });
+      if (isSupabaseBackendReady()) {
+        await patchSupabaseUser(targetUser.uid, { role: nextRole });
+        updateDoc(doc(liteDb, 'users', targetUser.uid), {
+          role: nextRole,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        onUsersChanged?.();
+      } else {
+        await updateDoc(doc(liteDb, 'users', targetUser.uid), {
+          role: nextRole,
+          updatedAt: serverTimestamp(),
+        });
+      }
       showTempFeedback(
         `Permissão de ${targetUser.displayName} atualizada para ${ROLE_LABELS[nextRole]}.`
       );
@@ -442,10 +487,19 @@ export function DatabaseSpreadsheetView({
   const handleToggleUserActive = async (targetUser: UserAccount) => {
     if (!isPleno || targetUser.uid === currentUser.uid) return;
     try {
-      await updateDoc(doc(liteDb, 'users', targetUser.uid), {
-        active: !targetUser.active,
-        updatedAt: serverTimestamp(),
-      });
+      if (isSupabaseBackendReady()) {
+        await patchSupabaseUser(targetUser.uid, { active: !targetUser.active });
+        updateDoc(doc(liteDb, 'users', targetUser.uid), {
+          active: !targetUser.active,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        onUsersChanged?.();
+      } else {
+        await updateDoc(doc(liteDb, 'users', targetUser.uid), {
+          active: !targetUser.active,
+          updatedAt: serverTimestamp(),
+        });
+      }
     } catch (err) {
       console.error('Erro ao alterar situação do usuário:', err);
       showTempError(formatFirestoreActionError(err));
@@ -492,8 +546,24 @@ export function DatabaseSpreadsheetView({
             trimmedPass
           );
           const userDocPath = `users/${created.uid}`;
-          try {
-            await setDoc(doc(liteDb, 'users', created.uid), {
+          let sbAuthNote = '';
+          if (isSupabaseBackendReady()) {
+            const sbRes = await upsertSupabaseUser({
+              uid: created.uid,
+              displayName: trimmedName.slice(0, 100),
+              email: created.email.slice(0, 150),
+              password: trimmedPass,
+              role: newUserRole,
+              active: true,
+            });
+            if (sbRes.authStatus?.created) {
+              sbAuthNote = ' Usuário criado também no Authentication oficial do Supabase.';
+            } else if (sbRes.authStatus?.alreadyExists) {
+              sbAuthNote = ' Usuário já existente no Authentication oficial do Supabase.';
+            } else if (sbRes.authStatus?.error) {
+              sbAuthNote = ` Aviso no Authentication do Supabase: ${sbRes.authStatus.error}`;
+            }
+            setDoc(doc(liteDb, 'users', created.uid), {
               uid: created.uid,
               displayName: trimmedName.slice(0, 100),
               email: created.email.slice(0, 150),
@@ -501,9 +571,22 @@ export function DatabaseSpreadsheetView({
               active: true,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            });
-          } catch (fsErr) {
-            handleFirestoreError(fsErr, OperationType.CREATE, userDocPath);
+            }).catch(() => {});
+            onUsersChanged?.();
+          } else {
+            try {
+              await setDoc(doc(liteDb, 'users', created.uid), {
+                uid: created.uid,
+                displayName: trimmedName.slice(0, 100),
+                email: created.email.slice(0, 150),
+                role: newUserRole,
+                active: true,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            } catch (fsErr) {
+              handleFirestoreError(fsErr, OperationType.CREATE, userDocPath);
+            }
           }
 
           setNewUserName('');
@@ -511,7 +594,7 @@ export function DatabaseSpreadsheetView({
           setNewUserPassword('');
           setNewUserRole('usuario');
           showTempFeedback(
-            `Conta criada para ${trimmedName} (${ROLE_LABELS[newUserRole]}). A pessoa já pode entrar com e-mail e senha.`
+            `Conta criada para ${trimmedName} (${ROLE_LABELS[newUserRole]}). A pessoa já pode entrar com e-mail e senha.${sbAuthNote}`
           );
           return;
         } catch (authErr: unknown) {
@@ -532,14 +615,32 @@ export function DatabaseSpreadsheetView({
           }
           // If auth/operation-not-allowed, fall through to create invite + inform admin clearly
           const inviteId = emailToSafeId(trimmedEmail);
-          await setDoc(doc(liteDb, 'invites', inviteId), {
-            id: inviteId,
-            email: trimmedEmail.slice(0, 150),
-            displayName: trimmedName.slice(0, 100),
-            role: newUserRole,
-            createdBy: currentUser.uid,
-            createdAt: serverTimestamp(),
-          });
+          if (isSupabaseBackendReady()) {
+            await upsertSupabaseInvite({
+              id: inviteId,
+              email: trimmedEmail.slice(0, 150),
+              displayName: trimmedName.slice(0, 100),
+              role: newUserRole,
+            });
+            setDoc(doc(liteDb, 'invites', inviteId), {
+              id: inviteId,
+              email: trimmedEmail.slice(0, 150),
+              displayName: trimmedName.slice(0, 100),
+              role: newUserRole,
+              createdBy: currentUser.uid,
+              createdAt: serverTimestamp(),
+            }).catch(() => {});
+            onUsersChanged?.();
+          } else {
+            await setDoc(doc(liteDb, 'invites', inviteId), {
+              id: inviteId,
+              email: trimmedEmail.slice(0, 150),
+              displayName: trimmedName.slice(0, 100),
+              role: newUserRole,
+              createdBy: currentUser.uid,
+              createdAt: serverTimestamp(),
+            });
+          }
           setNewUserName('');
           setNewUserEmail('');
           setNewUserPassword('');
@@ -553,17 +654,35 @@ export function DatabaseSpreadsheetView({
       // No password provided -> save pre-registration invite for Google/first login
       const inviteId = emailToSafeId(trimmedEmail);
       const invitePath = `invites/${inviteId}`;
-      try {
-        await setDoc(doc(liteDb, 'invites', inviteId), {
+      if (isSupabaseBackendReady()) {
+        await upsertSupabaseInvite({
+          id: inviteId,
+          email: trimmedEmail.slice(0, 150),
+          displayName: trimmedName.slice(0, 100),
+          role: newUserRole,
+        });
+        setDoc(doc(liteDb, 'invites', inviteId), {
           id: inviteId,
           email: trimmedEmail.slice(0, 150),
           displayName: trimmedName.slice(0, 100),
           role: newUserRole,
           createdBy: currentUser.uid,
           createdAt: serverTimestamp(),
-        });
-      } catch (fsErr) {
-        handleFirestoreError(fsErr, OperationType.WRITE, invitePath);
+        }).catch(() => {});
+        onUsersChanged?.();
+      } else {
+        try {
+          await setDoc(doc(liteDb, 'invites', inviteId), {
+            id: inviteId,
+            email: trimmedEmail.slice(0, 150),
+            displayName: trimmedName.slice(0, 100),
+            role: newUserRole,
+            createdBy: currentUser.uid,
+            createdAt: serverTimestamp(),
+          });
+        } catch (fsErr) {
+          handleFirestoreError(fsErr, OperationType.WRITE, invitePath);
+        }
       }
 
       setNewUserName('');
@@ -581,10 +700,84 @@ export function DatabaseSpreadsheetView({
   const handleDeleteInvite = async (inviteId: string) => {
     if (!isPleno) return;
     try {
-      await deleteDoc(doc(liteDb, 'invites', inviteId));
+      if (isSupabaseBackendReady()) {
+        await deleteSupabaseInvite(inviteId);
+        deleteDoc(doc(liteDb, 'invites', inviteId)).catch(() => {});
+        onUsersChanged?.();
+      } else {
+        await deleteDoc(doc(liteDb, 'invites', inviteId));
+      }
       showTempFeedback('Pré-cadastro removido.');
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `invites/${inviteId}`);
+    }
+  };
+
+  const handleCopySql = async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+      setSqlCopied(true);
+      setTimeout(() => setSqlCopied(false), 2500);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = SUPABASE_SETUP_SQL;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setSqlCopied(true);
+      setTimeout(() => setSqlCopied(false), 2500);
+    }
+  };
+
+  const handleVerifySupabase = async () => {
+    if (!onCheckSupabase || checkingSupabase) return;
+    setCheckingSupabase(true);
+    setErrorMsg('');
+    try {
+      const st = await onCheckSupabase();
+      if (st?.tablesReady) {
+        const verifiedTables = st.tableChecks
+          .filter((t) => t.exists)
+          .map((t) => t.table)
+          .join(', ');
+        showTempFeedback(
+          `Supabase conectado (${st.projectHost})! Todas as ${st.tableChecks.length} tabelas verificadas: ${verifiedTables}.`
+        );
+      } else if (st?.configured) {
+        showTempError(st.message);
+      } else {
+        showTempError(
+          'Defina SUPABASE_URL e SUPABASE_ANON_KEY nas variáveis de ambiente (Secrets) do projeto.'
+        );
+      }
+    } finally {
+      setCheckingSupabase(false);
+    }
+  };
+
+  const handleMigrateClick = async () => {
+    if (!onMigrateToSupabase || migratingSupabase) return;
+    setMigratingSupabase(true);
+    setErrorMsg('');
+    try {
+      const res = await onMigrateToSupabase();
+      if (res.ok) {
+        const s = res.summary;
+        showTempFeedback(
+          s
+            ? `Sincronizado com Supabase: ${s.users} usuários, ${s.workspaces} listas e ${s.orders} pedidos.`
+            : 'Dados sincronizados com o Supabase.'
+        );
+      } else {
+        showTempError(res.error || 'Não foi possível migrar os dados para o Supabase.');
+      }
+    } catch (err) {
+      showTempError(err instanceof Error ? err.message : 'Erro na migração para o Supabase.');
+    } finally {
+      setMigratingSupabase(false);
     }
   };
 
@@ -731,6 +924,130 @@ export function DatabaseSpreadsheetView({
             Fechar
           </button>
         </div>
+      )}
+
+      {/* Admin-only Supabase Database Integration Panel */}
+      {isAnyAdmin && supabaseStatus && (
+        <section
+          aria-label="Integração com banco de dados Supabase"
+          className={`rounded-xl border p-4 space-y-3 ${
+            supabaseStatus.tablesReady
+              ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20'
+              : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20'
+          }`}
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <Database
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  supabaseStatus.tablesReady
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+                aria-hidden="true"
+              />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Banco de Dados Supabase
+                  </h3>
+                  <span
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                      supabaseStatus.tablesReady
+                        ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300'
+                        : 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300'
+                    }`}
+                  >
+                    {supabaseStatus.tablesReady
+                      ? `Ativo (${supabaseStatus.projectHost})`
+                      : supabaseStatus.configured
+                      ? `Conectado (${supabaseStatus.projectHost}) — faltam tabelas`
+                      : 'Aguardando Secrets no servidor'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  {supabaseStatus.tablesReady
+                    ? 'Usuários, pré-cadastros, listas por nível e pedidos estão sendo salvos automaticamente no Supabase.'
+                    : supabaseStatus.message}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onCheckSupabase && (
+                <button
+                  type="button"
+                  disabled={checkingSupabase}
+                  onClick={handleVerifySupabase}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${checkingSupabase ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{checkingSupabase ? 'Verificando...' : 'Verificar conexão'}</span>
+                </button>
+              )}
+
+              {supabaseStatus.tablesReady && onMigrateToSupabase && (
+                <button
+                  type="button"
+                  disabled={migratingSupabase}
+                  onClick={handleMigrateClick}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {migratingSupabase
+                      ? 'Sincronizando...'
+                      : 'Sincronizar dados atuais no Supabase'}
+                  </span>
+                </button>
+              )}
+
+              {!supabaseStatus.tablesReady && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCopySql}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800"
+                  >
+                    {sqlCopied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>SQL Copiado</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Copiar SQL das Tabelas</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSqlPreview((prev) => !prev)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    {showSqlPreview ? 'Ocultar SQL' : 'Ver SQL'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {!supabaseStatus.configured && (
+            <p className="text-xs text-amber-800 dark:text-amber-300">
+              Configure <strong>SUPABASE_URL</strong> e <strong>SUPABASE_ANON_KEY</strong> no painel de Secrets / Variáveis de Ambiente do projeto e clique em &ldquo;Verificar conexão&rdquo;.
+            </p>
+          )}
+
+          {showSqlPreview && !supabaseStatus.tablesReady && (
+            <pre className="max-h-64 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 p-3 text-[11px] leading-relaxed text-slate-100">
+              <code>{SUPABASE_SETUP_SQL}</code>
+            </pre>
+          )}
+        </section>
       )}
 
       {/* Sub-navigation tabs when Admin */}
