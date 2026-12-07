@@ -138,6 +138,7 @@ function cleanEnvVal(raw?: string): string {
   ) {
     val = val.slice(1, -1).trim();
   }
+  val = val.replace(/^Bearer\s+/i, '').trim();
   if (
     !val ||
     /^(MY_|YOUR_|CHANGEME|PLACEHOLDER|REPLACE_ME)/i.test(val) ||
@@ -151,6 +152,8 @@ function cleanEnvVal(raw?: string): string {
 
 let serviceRoleRejectedUntil = 0;
 let lastRejectedServiceKey = '';
+let serviceRoleRestDeniedUntil = 0;
+let lastRestDeniedServiceKey = '';
 
 function isServiceRoleRejected(serviceRoleKey: string): boolean {
   if (!serviceRoleKey) return false;
@@ -165,6 +168,21 @@ function markServiceRoleRejected(serviceRoleKey: string): void {
   if (!serviceRoleKey) return;
   lastRejectedServiceKey = serviceRoleKey;
   serviceRoleRejectedUntil = Date.now() + 60_000;
+}
+
+function isServiceRoleRestDenied(serviceRoleKey: string): boolean {
+  if (!serviceRoleKey) return false;
+  if (lastRestDeniedServiceKey !== serviceRoleKey) {
+    serviceRoleRestDeniedUntil = 0;
+    return false;
+  }
+  return Date.now() < serviceRoleRestDeniedUntil;
+}
+
+function markServiceRoleRestDenied(serviceRoleKey: string): void {
+  if (!serviceRoleKey) return;
+  lastRestDeniedServiceKey = serviceRoleKey;
+  serviceRoleRestDeniedUntil = Date.now() + 60_000;
 }
 
 function getSupabaseConfig(): {
@@ -254,6 +272,91 @@ function buildSupabaseHeaders(
     }
   }
   return headers;
+}
+
+async function findSupabaseAuthUserIdByEmail(
+  baseUrl: string,
+  serviceRoleKey: string,
+  email: string
+): Promise<string> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !serviceRoleKey) return '';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    for (let page = 1; page <= 5; page++) {
+      const listResp = await fetch(
+        `${baseUrl}/auth/v1/admin/users?page=${page}&per_page=200`,
+        {
+          method: 'GET',
+          headers: buildSupabaseHeaders(serviceRoleKey),
+          signal: controller.signal,
+        }
+      );
+      if (!listResp.ok) {
+        if (listResp.status === 401 || listResp.status === 403) {
+          markServiceRoleRejected(serviceRoleKey);
+        }
+        return '';
+      }
+      const listData = (await listResp.json().catch(() => null)) as {
+        users?: Array<{ id?: string; email?: string }>;
+      } | null;
+      const pageUsers = listData?.users || [];
+      const match = pageUsers.find(
+        (u) =>
+          typeof u.email === 'string' &&
+          u.email.toLowerCase() === cleanEmail
+      );
+      if (match?.id) return match.id;
+      if (pageUsers.length < 200) break;
+    }
+    return '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function updateSupabaseAuthUserById(params: {
+  baseUrl: string;
+  serviceRoleKey: string;
+  authUserId: string;
+  password?: string;
+  displayName?: string;
+}): Promise<boolean> {
+  const { baseUrl, serviceRoleKey, authUserId, password, displayName } = params;
+  if (!authUserId || !serviceRoleKey) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const body: Record<string, unknown> = { email_confirm: true };
+    if (password && password.length >= 6) {
+      body.password = password;
+    }
+    if (displayName && displayName.trim()) {
+      const cleanName = displayName.trim().slice(0, 100);
+      body.user_metadata = { display_name: cleanName, full_name: cleanName };
+    }
+    const resp = await fetch(
+      `${baseUrl}/auth/v1/admin/users/${encodeURIComponent(authUserId)}`,
+      {
+        method: 'PUT',
+        headers: buildSupabaseHeaders(serviceRoleKey),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      }
+    );
+    if (resp.status === 401 || resp.status === 403) {
+      markServiceRoleRejected(serviceRoleKey);
+    }
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function createSupabaseAuthUser(params: {
@@ -509,6 +612,38 @@ async function sbFetchWithKey<T>(
   }
 }
 
+function isInvalidApiKeyError(status: number, errorText: string): boolean {
+  const lower = errorText.toLowerCase();
+  if (lower.includes('permission denied')) return false;
+  return (
+    status === 401 ||
+    lower.includes('invalid api key') ||
+    lower.includes('invalid jwt') ||
+    lower.includes('no api key')
+  );
+}
+
+function describeSupabaseKeyType(key: string): string {
+  if (!key) return 'none';
+  if (key.startsWith('sb_publishable_')) return 'sb_publishable';
+  if (key.startsWith('sb_secret_')) return 'sb_secret';
+  if (key.startsWith('eyJ')) {
+    try {
+      const parts = key.split('.');
+      if (parts.length === 3 && parts[1]) {
+        const payload = JSON.parse(
+          Buffer.from(parts[1], 'base64url').toString('utf8')
+        ) as { role?: string; ref?: string };
+        return `jwt:${payload.role || 'unknown'}`;
+      }
+    } catch {
+      return 'jwt:malformed';
+    }
+    return 'jwt:malformed';
+  }
+  return 'other';
+}
+
 async function sbRequest<T>(
   restPath: string,
   options?: {
@@ -527,18 +662,31 @@ async function sbRequest<T>(
     };
   }
 
-  const primary = await sbFetchWithKey<T>(cfg.baseUrl, cfg.apiKey, restPath, options);
-  if (
-    !primary.ok &&
+  const useAnonDirectly =
     cfg.activeKeyMode === 'service_role' &&
     cfg.anonKey &&
-    cfg.anonKey !== cfg.apiKey &&
-    (primary.status === 401 ||
-      primary.status === 403 ||
-      primary.errorText.toLowerCase().includes('invalid api key'))
+    isServiceRoleRestDenied(cfg.serviceRoleKey);
+
+  const activeRestKey = useAnonDirectly ? cfg.anonKey : cfg.apiKey;
+  const primary = await sbFetchWithKey<T>(cfg.baseUrl, activeRestKey, restPath, options);
+  if (
+    !primary.ok &&
+    !useAnonDirectly &&
+    cfg.activeKeyMode === 'service_role' &&
+    cfg.anonKey &&
+    cfg.anonKey !== cfg.apiKey
   ) {
-    markServiceRoleRejected(cfg.serviceRoleKey);
-    return sbFetchWithKey<T>(cfg.baseUrl, cfg.anonKey, restPath, options);
+    if (isInvalidApiKeyError(primary.status, primary.errorText)) {
+      markServiceRoleRejected(cfg.serviceRoleKey);
+      return sbFetchWithKey<T>(cfg.baseUrl, cfg.anonKey, restPath, options);
+    }
+    if (primary.errorText.toLowerCase().includes('permission denied')) {
+      const fallback = await sbFetchWithKey<T>(cfg.baseUrl, cfg.anonKey, restPath, options);
+      if (fallback.ok) {
+        markServiceRoleRestDenied(cfg.serviceRoleKey);
+        return fallback;
+      }
+    }
   }
 
   return primary;
@@ -1046,6 +1194,9 @@ async function checkSupabaseStatus(): Promise<SupabaseStatusResponse> {
     message = `Conectado ao Supabase (${cfg.projectHost}), mas faltam tabelas no banco: ${missingTables.join(', ')}. Execute o script SQL abaixo no SQL Editor do Supabase.`;
   }
 
+  const serviceRoleInvalid = isServiceRoleRejected(cfg.serviceRoleKey);
+  const serviceRoleReady = Boolean(cfg.serviceRoleKey && !serviceRoleInvalid);
+
   return {
     configured: true,
     connected,
@@ -1054,6 +1205,8 @@ async function checkSupabaseStatus(): Promise<SupabaseStatusResponse> {
     missingTables,
     tableChecks: checks,
     message,
+    serviceRoleReady,
+    serviceRoleInvalid,
   };
 }
 
@@ -1062,8 +1215,16 @@ function buildApiRouter(): express.Router {
 
   router.get('/health', async (req, res) => {
     if (req.query.check === 'supabase') {
-      const status = await checkSupabaseStatus();
       const cfg = getSupabaseConfig();
+      const [serviceProbe, anonProbe] = await Promise.all([
+        cfg.configured && cfg.serviceRoleKey
+          ? sbFetchWithKey<unknown[]>(cfg.baseUrl, cfg.serviceRoleKey, 'users?select=uid&limit=1')
+          : Promise.resolve(null),
+        cfg.configured && cfg.anonKey
+          ? sbFetchWithKey<unknown[]>(cfg.baseUrl, cfg.anonKey, 'users?select=uid&limit=1')
+          : Promise.resolve(null),
+      ]);
+      const status = await checkSupabaseStatus();
       res.json({
         ok: true,
         supabaseConfigured: status.configured,
@@ -1076,6 +1237,14 @@ function buildApiRouter(): express.Router {
         hasAnonKey: Boolean(cfg.anonKey),
         hasServiceRoleKey: Boolean(cfg.serviceRoleKey),
         serviceRoleInvalid: isServiceRoleRejected(cfg.serviceRoleKey),
+        serviceRoleKeyType: describeSupabaseKeyType(cfg.serviceRoleKey),
+        anonKeyType: describeSupabaseKeyType(cfg.anonKey),
+        serviceProbe: serviceProbe
+          ? { ok: serviceProbe.ok, status: serviceProbe.status, error: serviceProbe.errorText || null }
+          : null,
+        anonProbe: anonProbe
+          ? { ok: anonProbe.ok, status: anonProbe.status, error: anonProbe.errorText || null }
+          : null,
       });
       return;
     }
@@ -1877,22 +2046,87 @@ function buildApiRouter(): express.Router {
       role?: string;
       active?: boolean;
     };
-    const uid = String(body.uid || '')
+    const rawUid = String(body.uid || '')
       .replace(/[^a-zA-Z0-9_-]/g, '_')
       .slice(0, 150);
     const displayName = String(body.displayName || '').trim().slice(0, 100);
     const email = String(body.email || '').trim().toLowerCase().slice(0, 150);
     const password =
-      typeof body.password === 'string' && body.password.length >= 6
+      typeof body.password === 'string' && body.password.length >= 6 && body.password.length <= 200
         ? body.password
         : undefined;
     const role = VALID_ROLES.has(String(body.role))
       ? (String(body.role) as SbUserRow['role'])
       : 'usuario';
 
-    if (!uid || !displayName || !email.includes('@')) {
+    if (!displayName || !email.includes('@')) {
       res.status(400).json({ error: 'Dados de usuário inválidos.' });
       return;
+    }
+
+    const existingByEmail = await sbRequest<SbUserRow[]>(
+      `users?email=eq.${encodeURIComponent(email)}&select=uid&limit=1`
+    );
+    if (existingByEmail.ok && existingByEmail.data?.[0]) {
+      const existingUid = existingByEmail.data[0].uid;
+      if (!rawUid || existingUid !== rawUid) {
+        res.status(409).json({
+          error: 'Este e-mail já está cadastrado na tabela de usuários do Supabase.',
+        });
+        return;
+      }
+    }
+
+    const cfg = getSupabaseConfig();
+    const usableServiceKey =
+      cfg.serviceRoleKey && !isServiceRoleRejected(cfg.serviceRoleKey)
+        ? cfg.serviceRoleKey
+        : '';
+
+    let resolvedUid = rawUid;
+    let authResult: Awaited<ReturnType<typeof createSupabaseAuthUser>>;
+
+    if (!resolvedUid) {
+      authResult = await createSupabaseAuthUser({
+        email,
+        password,
+        displayName,
+        firebaseUid: '',
+      });
+      if (authResult.supabaseAuthId) {
+        resolvedUid = authResult.supabaseAuthId;
+      } else if (authResult.alreadyExists) {
+        if (usableServiceKey) {
+          const existingAuthId = await findSupabaseAuthUserIdByEmail(
+            cfg.baseUrl,
+            usableServiceKey,
+            email
+          );
+          if (existingAuthId) {
+            resolvedUid = existingAuthId;
+            if (password) {
+              await updateSupabaseAuthUserById({
+                baseUrl: cfg.baseUrl,
+                serviceRoleKey: usableServiceKey,
+                authUserId: existingAuthId,
+                password,
+                displayName,
+              });
+            }
+          }
+        }
+        if (!resolvedUid && authResult.ok) {
+          resolvedUid = crypto.randomUUID();
+        }
+      }
+      if (!resolvedUid) {
+        res.status(502).json({
+          error:
+            authResult.errorText ||
+            'Não foi possível criar o usuário no Authentication do Supabase.',
+        });
+        return;
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -1900,7 +2134,7 @@ function buildApiRouter(): express.Router {
       method: 'POST',
       prefer: 'resolution=merge-duplicates,return=representation',
       body: {
-        uid,
+        uid: resolvedUid,
         display_name: displayName,
         email,
         role,
@@ -1914,20 +2148,47 @@ function buildApiRouter(): express.Router {
       return;
     }
 
-    const authResult = await createSupabaseAuthUser({
-      email,
-      password,
-      displayName,
-      firebaseUid: uid,
-    });
+    if (rawUid) {
+      authResult = await createSupabaseAuthUser({
+        email,
+        password,
+        displayName,
+        firebaseUid: resolvedUid,
+      });
+      if (authResult.alreadyExists && password && usableServiceKey) {
+        const existingAuthId = await findSupabaseAuthUserIdByEmail(
+          cfg.baseUrl,
+          usableServiceKey,
+          email
+        );
+        if (existingAuthId) {
+          await updateSupabaseAuthUserById({
+            baseUrl: cfg.baseUrl,
+            serviceRoleKey: usableServiceKey,
+            authUserId: existingAuthId,
+            password,
+            displayName,
+          });
+        }
+      }
+    }
 
+    const savedRow = saveRes.data?.[0];
     res.json({
       ok: true,
-      user: saveRes.data?.[0] ? mapUserFromDb(saveRes.data[0]) : null,
+      user: savedRow
+        ? mapUserFromDb(savedRow)
+        : {
+            uid: resolvedUid,
+            displayName,
+            email,
+            role,
+            active: body.active !== false,
+          },
       authStatus: {
-        created: authResult.created,
-        alreadyExists: authResult.alreadyExists,
-        error: authResult.ok ? undefined : authResult.errorText,
+        created: authResult!.created,
+        alreadyExists: authResult!.alreadyExists,
+        error: authResult!.ok ? undefined : authResult!.errorText,
       },
     });
   });
@@ -2039,12 +2300,15 @@ function buildApiRouter(): express.Router {
       }
 
       let authDeleted = false;
+      let authWarning = '';
       const cfg = getSupabaseConfig();
-      if (
-        cfg.configured &&
-        cfg.serviceRoleKey &&
-        !isServiceRoleRejected(cfg.serviceRoleKey)
-      ) {
+      if (!cfg.serviceRoleKey) {
+        authWarning =
+          'Usuário excluído da tabela do app, mas permanece em Authentication → Users no Supabase porque a chave SUPABASE_SERVICE_ROLE_KEY ainda não foi configurada nos Secrets.';
+      } else if (isServiceRoleRejected(cfg.serviceRoleKey)) {
+        authWarning =
+          'Usuário excluído da tabela do app, mas permanece em Authentication → Users no Supabase porque a chave SUPABASE_SERVICE_ROLE_KEY configurada nos Secrets foi recusada como inválida.';
+      } else if (cfg.configured) {
         const isUuid =
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
             targetUid
@@ -2054,26 +2318,14 @@ function buildApiRouter(): express.Router {
         try {
           let authUserId = isUuid ? targetUid : '';
           if (!authUserId && existing.email) {
-            const listResp = await fetch(
-              `${cfg.baseUrl}/auth/v1/admin/users?page=1&per_page=200`,
-              {
-                method: 'GET',
-                headers: buildSupabaseHeaders(cfg.serviceRoleKey),
-                signal: controller.signal,
-              }
+            authUserId = await findSupabaseAuthUserIdByEmail(
+              cfg.baseUrl,
+              cfg.serviceRoleKey,
+              existing.email
             );
-            if (listResp.ok) {
-              const listData = (await listResp.json().catch(() => null)) as {
-                users?: Array<{ id?: string; email?: string }>;
-              } | null;
-              const match = listData?.users?.find(
-                (u) =>
-                  typeof u.email === 'string' &&
-                  u.email.toLowerCase() === existing.email.toLowerCase()
-              );
-              if (match?.id) {
-                authUserId = match.id;
-              }
+            if (!authUserId && isServiceRoleRejected(cfg.serviceRoleKey)) {
+              authWarning =
+                'Usuário excluído da tabela do app, mas a SUPABASE_SERVICE_ROLE_KEY foi recusada ao acessar Authentication → Users do Supabase.';
             }
           }
           if (authUserId) {
@@ -2085,12 +2337,21 @@ function buildApiRouter(): express.Router {
                 signal: controller.signal,
               }
             );
-            if (delAuthResp.ok || delAuthResp.status === 404) {
-              authDeleted = delAuthResp.ok;
+            if (delAuthResp.ok) {
+              authDeleted = true;
+            } else if (delAuthResp.status === 404) {
+              authDeleted = true;
+            } else {
+              if (delAuthResp.status === 401 || delAuthResp.status === 403) {
+                markServiceRoleRejected(cfg.serviceRoleKey);
+              }
+              authWarning =
+                'Usuário excluído da tabela do app, mas o Supabase recusou a exclusão em Authentication → Users (verifique se SUPABASE_SERVICE_ROLE_KEY é a chave service_role / secret correta).';
             }
           }
         } catch {
-          // Best-effort Supabase Auth cleanup
+          authWarning =
+            'Usuário excluído da tabela do app, mas houve falha de rede ao remover de Authentication → Users no Supabase.';
         } finally {
           clearTimeout(timer);
         }
@@ -2116,7 +2377,11 @@ function buildApiRouter(): express.Router {
         return;
       }
 
-      res.json({ ok: true, authDeleted });
+      res.json({
+        ok: true,
+        authDeleted,
+        ...(authWarning ? { authWarning } : {}),
+      });
     }
   );
 

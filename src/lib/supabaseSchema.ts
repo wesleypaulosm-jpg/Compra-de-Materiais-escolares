@@ -12,6 +12,8 @@ export interface SupabaseStatusResponse {
   missingTables: string[];
   tableChecks: SupabaseTableCheck[];
   message: string;
+  serviceRoleReady?: boolean;
+  serviceRoleInvalid?: boolean;
 }
 
 export const SUPABASE_REQUIRED_TABLES = [
@@ -109,8 +111,8 @@ create policy "listacoletiva_workspaces_api" on public.workspaces for all to ano
 drop policy if exists "listacoletiva_orders_api" on public.orders;
 create policy "listacoletiva_orders_api" on public.orders for all to anon, authenticated using (true) with check (true);
 
-grant usage on schema public to anon, authenticated;
-grant select, insert, update, delete on public.users, public.invites, public.shared_workspaces, public.workspaces, public.orders to anon, authenticated;
+grant usage on schema public to anon, authenticated, service_role;
+grant select, insert, update, delete on public.users, public.invites, public.shared_workspaces, public.workspaces, public.orders to anon, authenticated, service_role;
 
 notify pgrst, 'reload schema';
 `;

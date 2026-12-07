@@ -347,6 +347,7 @@ export async function deleteSupabaseOrder(orderId: string): Promise<void> {
 
 export interface SupabaseAuthSyncResult {
   ok: boolean;
+  user?: UserAccount | null;
   authStatus?: {
     created: boolean;
     alreadyExists: boolean;
@@ -370,7 +371,7 @@ export async function syncSelfToSupabaseAuth(params: {
 }
 
 export async function upsertSupabaseUser(user: {
-  uid: string;
+  uid?: string;
   displayName: string;
   email: string;
   password?: string;
@@ -399,8 +400,8 @@ export async function patchSupabaseUser(
 
 export async function deleteSupabaseUser(
   uid: string
-): Promise<{ ok: boolean; authDeleted?: boolean }> {
-  return apiRequest<{ ok: boolean; authDeleted?: boolean }>(
+): Promise<{ ok: boolean; authDeleted?: boolean; authWarning?: string }> {
+  return apiRequest<{ ok: boolean; authDeleted?: boolean; authWarning?: string }>(
     `/api/supabase/users/${encodeURIComponent(uid)}`,
     {
       method: 'DELETE',

@@ -521,19 +521,26 @@ export function DatabaseSpreadsheetView({
     setDeletingUserUid(targetUser.uid);
     try {
       let authNote = '';
+      let authWarning = '';
       if (isSupabaseBackendReady()) {
         const res = await deleteSupabaseUser(targetUser.uid);
         deleteDoc(doc(liteDb, 'users', targetUser.uid)).catch(() => {});
         onUsersChanged?.();
         if (res.authDeleted) {
           authNote = ' (removido também do Authentication do Supabase)';
+        } else if (res.authWarning) {
+          authWarning = res.authWarning;
         }
       } else {
         await deleteDoc(doc(liteDb, 'users', targetUser.uid));
         onUsersChanged?.();
       }
       setConfirmDeleteUserUid(null);
-      showTempFeedback(`Usuário ${targetUser.displayName} excluído${authNote}.`);
+      if (authWarning) {
+        showTempError(authWarning);
+      } else {
+        showTempFeedback(`Usuário ${targetUser.displayName} excluído${authNote}.`);
+      }
     } catch (err) {
       console.error('Erro ao excluir usuário:', err);
       showTempError(formatFirestoreActionError(err));
@@ -639,8 +646,56 @@ export function DatabaseSpreadsheetView({
               ? String((authErr as { code: string }).code)
               : '';
 
+          if (
+            isSupabaseBackendReady() &&
+            (code === 'auth/email-already-in-use' ||
+              code === 'auth/operation-not-allowed')
+          ) {
+            try {
+              const sbRes = await upsertSupabaseUser({
+                displayName: trimmedName.slice(0, 100),
+                email: trimmedEmail.slice(0, 150),
+                password: trimmedPass,
+                role: newUserRole,
+                active: true,
+              });
+              const createdUid = sbRes.user?.uid;
+              if (createdUid) {
+                setDoc(doc(liteDb, 'users', createdUid), {
+                  uid: createdUid,
+                  displayName: trimmedName.slice(0, 100),
+                  email: trimmedEmail.slice(0, 150),
+                  role: newUserRole,
+                  active: true,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                }).catch(() => {});
+              }
+              onUsersChanged?.();
+              setNewUserName('');
+              setNewUserEmail('');
+              setNewUserPassword('');
+              setNewUserRole('usuario');
+              const sbAuthNote = sbRes.authStatus?.error
+                ? ` Aviso no Authentication do Supabase: ${sbRes.authStatus.error}`
+                : ' Login ativado diretamente no Authentication do Supabase.';
+              showTempFeedback(
+                `Conta criada para ${trimmedName} (${ROLE_LABELS[newUserRole]}). A pessoa já pode entrar com e-mail e senha.${sbAuthNote}`
+              );
+            } catch (sbErr: unknown) {
+              const msg =
+                sbErr instanceof Error && sbErr.message
+                  ? sbErr.message
+                  : 'Não foi possível criar a conta diretamente no Supabase.';
+              setUserFormError(msg);
+            }
+            return;
+          }
+
           if (code === 'auth/email-already-in-use') {
-            setUserFormError('Este e-mail já possui conta no Firebase Auth.');
+            setUserFormError(
+              'Este e-mail ainda possui conta no Firebase Auth (a exclusão no app remove do banco de dados, mas contas de outros usuários no Firebase Auth só podem ser removidas no Firebase Console → Authentication → Users).'
+            );
             return;
           }
           if (code !== 'auth/operation-not-allowed') {
@@ -649,34 +704,16 @@ export function DatabaseSpreadsheetView({
             );
             return;
           }
-          // If auth/operation-not-allowed, fall through to create invite + inform admin clearly
+          // If auth/operation-not-allowed without Supabase, save invite
           const inviteId = emailToSafeId(trimmedEmail);
-          if (isSupabaseBackendReady()) {
-            await upsertSupabaseInvite({
-              id: inviteId,
-              email: trimmedEmail.slice(0, 150),
-              displayName: trimmedName.slice(0, 100),
-              role: newUserRole,
-            });
-            setDoc(doc(liteDb, 'invites', inviteId), {
-              id: inviteId,
-              email: trimmedEmail.slice(0, 150),
-              displayName: trimmedName.slice(0, 100),
-              role: newUserRole,
-              createdBy: currentUser.uid,
-              createdAt: serverTimestamp(),
-            }).catch(() => {});
-            onUsersChanged?.();
-          } else {
-            await setDoc(doc(liteDb, 'invites', inviteId), {
-              id: inviteId,
-              email: trimmedEmail.slice(0, 150),
-              displayName: trimmedName.slice(0, 100),
-              role: newUserRole,
-              createdBy: currentUser.uid,
-              createdAt: serverTimestamp(),
-            });
-          }
+          await setDoc(doc(liteDb, 'invites', inviteId), {
+            id: inviteId,
+            email: trimmedEmail.slice(0, 150),
+            displayName: trimmedName.slice(0, 100),
+            role: newUserRole,
+            createdBy: currentUser.uid,
+            createdAt: serverTimestamp(),
+          });
           setNewUserName('');
           setNewUserEmail('');
           setNewUserPassword('');
@@ -996,8 +1033,10 @@ export function DatabaseSpreadsheetView({
                   >
                     {supabaseStatus.tablesReady
                       ? `Ativo (${supabaseStatus.projectHost})`
-                      : supabaseStatus.configured
+                      : supabaseStatus.configured && supabaseStatus.connected
                       ? `Conectado (${supabaseStatus.projectHost}) — faltam tabelas`
+                      : supabaseStatus.configured
+                      ? `Erro de conexão (${supabaseStatus.projectHost})`
                       : 'Aguardando Secrets no servidor'}
                   </span>
                 </div>
@@ -1075,6 +1114,15 @@ export function DatabaseSpreadsheetView({
           {!supabaseStatus.configured && (
             <p className="text-xs text-amber-800 dark:text-amber-300">
               Configure <strong>SUPABASE_URL</strong> e <strong>SUPABASE_ANON_KEY</strong> no painel de Secrets / Variáveis de Ambiente do projeto e clique em &ldquo;Verificar conexão&rdquo;.
+            </p>
+          )}
+
+          {supabaseStatus.tablesReady && supabaseStatus.serviceRoleReady === false && (
+            <p className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+              {supabaseStatus.serviceRoleInvalid
+                ? 'A chave SUPABASE_SERVICE_ROLE_KEY nos Secrets foi recusada como inválida pelo Supabase. '
+                : 'A chave SUPABASE_SERVICE_ROLE_KEY ainda não foi configurada nos Secrets. '}
+              Sem uma chave <strong>service_role / secret</strong> válida (copiada em Supabase → Project Settings → API), as contas excluídas saem da tabela do app, mas permanecem em <strong>Authentication → Users</strong> no Supabase.
             </p>
           )}
 

@@ -113,47 +113,30 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           // Non-blocking if verification email fails
         }
       } else {
+        const sbVerify = await verifySupabaseLogin({
+          email: trimmedEmail,
+          password,
+        }).catch(() => null);
+
+        if (sbVerify?.verified && sbVerify.session) {
+          setSupabaseSession(sbVerify.session);
+          return;
+        }
+
+        if (sbVerify?.reason === 'too_many_requests') {
+          setErrorMsg(
+            'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.'
+          );
+          return;
+        }
+
         try {
           await signInWithEmailAndPassword(auth, trimmedEmail, password);
           syncSelfToSupabaseAuth({ password }).catch(() => {});
         } catch (loginErr: unknown) {
-          const loginCode =
-            typeof loginErr === 'object' && loginErr !== null && 'code' in loginErr
-              ? String((loginErr as { code: string }).code)
-              : '';
-
-          const canTrySupabaseBridge =
-            loginCode === 'auth/user-not-found' ||
-            loginCode === 'auth/wrong-password' ||
-            loginCode === 'auth/invalid-credential' ||
-            loginCode === 'auth/operation-not-allowed' ||
-            loginCode === 'auth/admin-restricted-operation' ||
-            loginCode === 'auth/too-many-requests';
-
-          if (!canTrySupabaseBridge) {
-            throw loginErr;
-          }
-
-          const sbVerify = await verifySupabaseLogin({
-            email: trimmedEmail,
-            password,
-          });
-
-          if (sbVerify?.verified && sbVerify.session) {
-            setSupabaseSession(sbVerify.session);
-            return;
-          }
-
           if (sbVerify?.reason === 'email_not_confirmed') {
             setErrorMsg(
               'Este usuário foi criado no Supabase, mas o e-mail ainda não foi confirmado. No painel do Supabase (Authentication → Users), confirme o usuário ou ative "Auto Confirm User" e tente novamente.'
-            );
-            return;
-          }
-
-          if (sbVerify?.reason === 'too_many_requests') {
-            setErrorMsg(
-              'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.'
             );
             return;
           }
